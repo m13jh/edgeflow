@@ -121,11 +121,6 @@ Status RknnBackend::Load(const ModelConfig& config) {
         if (config.model_path.empty()) {
             return Status::InvalidArgument("RKNN model path must not be empty");
         }
-        // Day 9 实现 SHA-256 校验
-        // 当前不能静默忽略用户明确要求的完整性校验
-        if (!config.expected_sha256.empty()) {
-            return Status::Unsupported("Model SHA-256 verification is not implemented yet");
-        }
         // 2. 校验后端私有配置
         std::string_view core_mask;
         Status status = ParseBackendOptions(config, core_mask);
@@ -134,7 +129,7 @@ Status RknnBackend::Load(const ModelConfig& config) {
         }
         // 3. 创建临时 Context
         RknnContext candidate;
-        status = candidate.LoadFromFile(config.model_path);
+        status = candidate.LoadFromFile(config.model_path, config.expected_sha256);
         if (!status.ok()) {
             return status;
         }
@@ -162,7 +157,7 @@ Status RknnBackend::Load(const ModelConfig& config) {
         output_descs_ = std::move(new_output_descs);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("RknnBackend::Load: out of memory");
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error& e) {
         return Status::RuntimeError("RknnBackend::Load: allocation failed: " + std::string(e.what()));
     }

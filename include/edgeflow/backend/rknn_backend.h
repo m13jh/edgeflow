@@ -24,6 +24,10 @@ public:
     const RknnContext& raw_context() const noexcept {
         return ctx_;
     }
+    // 获取已加载模型文件的 64 位小写 SHA-256
+    const std::string& model_sha256() const noexcept {
+        return ctx_.model_sha256();
+    }
 
 private:
     RknnContext ctx_;

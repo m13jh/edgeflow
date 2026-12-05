@@ -37,6 +37,8 @@ add_library(edgeflow_core STATIC
     src/core/latency_stats.cpp
     src/backend/tensor.cpp
     src/backend/mock/mock_backend.cpp
+    src/core/sha256.cpp
+    src/core/process_probe.cpp
 )
 
 target_include_directories(edgeflow_core

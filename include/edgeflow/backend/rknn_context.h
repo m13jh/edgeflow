@@ -43,7 +43,7 @@ public:
     RknnContext& operator=(const RknnContext&) = delete;
     RknnContext(RknnContext&& other) noexcept;
     RknnContext& operator=(RknnContext&& other) noexcept;
-    Status LoadFromFile(const std::string& model_path);
+    Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "");
     Status QuerySdkVersion(RknnSdkVersion& out) const;
     Status RunRgbUint8(const std::uint8_t* input_data, std::size_t input_size, std::vector<std::vector<float>>& outputs);
     void Reset() noexcept;
@@ -73,10 +73,18 @@ public:
         return output_attrs_;
     }
 
+    /**
+     * 获取已加载模型文件的 64 位小写 SHA-256
+     */
+    const std::string& model_sha256() const noexcept {
+        return model_sha256_;
+    }
+
 private:
     std::uint64_t handle_ = 0;                 // RKNN Runtime 模型上下文句柄
     std::vector<RknnTensorInfo> input_attrs_;  // 模型所有输入 Tensor 的信息
     std::vector<RknnTensorInfo> output_attrs_; // 模型所有输出 Tensor 的信息
+    std::string model_sha256_;                 // 已加载模型文件的 64 位小写 SHA-256
 };
 
 } // namespace edgeflow

@@ -2,6 +2,8 @@
 #include "edgeflow/backend/rknn_context.h"
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/image_io.h"
+#include "edgeflow/core/process_probe.h"
+#include "edgeflow/core/sha256.h"
 #include "edgeflow/core/status.h"
 #include "edgeflow/core/system_probe.h"
 #include <algorithm>
@@ -316,9 +318,16 @@ void TestRknnBackendErrorPaths() {
     ModelConfig config;
     CHECK(backend.Load(config).code() == ErrorCode::InvalidArgument);
     config.model_path = "/tmp/edgeflow_unloaded_backend_model.rknn";
+    config.expected_sha256 = "invalid_hex";
+    CHECK(backend.Load(config).code() == ErrorCode::InvalidArgument);
     config.expected_sha256 = std::string(64, 'a');
-    CHECK(backend.Load(config).code() == ErrorCode::Unsupported);
+    CHECK(backend.Load(config).code() == ErrorCode::NotFound);
+
+    ScopedTempFile fake_model("sha_mismatch", { 'R', 'K', 'N', 'N' });
+    config.model_path = fake_model.path();
+    CHECK(backend.Load(config).code() == ErrorCode::RuntimeError);
     config.expected_sha256.clear();
+    config.model_path = "/tmp/edgeflow_unloaded_backend_model.rknn";
     config.backend_options["threads"] = "4";
     CHECK(backend.Load(config).code() == ErrorCode::InvalidArgument);
     config.backend_options.clear();
@@ -336,12 +345,17 @@ void TestRknnBackendMobileNetInference() {
     IInferenceBackend& iface = backend;
     ModelConfig config;
     config.model_path = SystemProbe::kDefaultModelPath;
+    std::string expected_model_sha256;
+    CHECK(ComputeFileSha256Hex(config.model_path, expected_model_sha256).ok());
+    CHECK(!expected_model_sha256.empty());
+    config.expected_sha256 = expected_model_sha256;
     config.backend_options["core_mask"] = "auto";
     const auto load = iface.Load(config);
     CHECK(load.ok());
     if (!load.ok())
         return;
     CHECK(iface.IsLoaded());
+    CHECK(backend.model_sha256() == expected_model_sha256);
     CHECK(iface.InputDescs().size() == 1);
     CHECK(iface.OutputDescs().size() == 1);
     if (iface.InputDescs().size() != 1 || iface.OutputDescs().size() != 1)
@@ -359,7 +373,11 @@ void TestRknnBackendMobileNetInference() {
     ModelConfig missing = config;
     missing.model_path = "/tmp/edgeflow_rknn_backend_reload_missing_99999.rknn";
     CHECK(iface.Load(missing).code() == ErrorCode::NotFound);
+    ModelConfig tampered = config;
+    tampered.expected_sha256.back() = (expected_model_sha256.back() == '0' ? '1' : '0');
+    CHECK(iface.Load(tampered).code() == ErrorCode::RuntimeError);
     CHECK(backend.IsLoaded());
+    CHECK(backend.model_sha256() == expected_model_sha256);
     CHECK(iface.InputDescs().size() == 1);
     CHECK(iface.OutputDescs().size() == 1);
     if (!backend.IsLoaded() || iface.InputDescs().size() != 1 || iface.OutputDescs().size() != 1)
@@ -433,6 +451,23 @@ void TestRknnBackendMobileNetInference() {
     const auto* best = std::max_element(scores, scores + 1001);
     CHECK(static_cast<std::size_t>(best - scores) == 156U);
     CHECK(*best > 0.90f);
+
+    // 连续 20 次实机推理句柄零泄漏验证
+    ProcessSample proc_before{}, proc_after{};
+    CHECK(ProcessProbe::CollectSelf(proc_before).ok());
+    for (int iter = 0; iter < 20; ++iter) {
+        outputs.clear();
+        CHECK(iface.Run(inputs, outputs).ok());
+    }
+    CHECK(ProcessProbe::CollectSelf(proc_after).ok());
+    const ProcessDelta proc_delta = ProcessProbe::ComputeDelta(proc_before, proc_after);
+    CHECK(proc_delta.open_fds_delta == 0);
+
+    iface.Reset();
+    CHECK(!iface.IsLoaded());
+    CHECK(iface.InputDescs().empty());
+    CHECK(iface.OutputDescs().empty());
+    CHECK(backend.model_sha256().empty());
 }
 
 } // namespace

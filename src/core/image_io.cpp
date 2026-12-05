@@ -202,7 +202,7 @@ Status LoadJpegRgb24(const std::string& path, RgbImage& out) {
         }
         return Status::RuntimeError("unexpected JPEG decode result");
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("out of memory decoding JPEG: " + path);
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error& e) {
         return Status::RuntimeError("invalid JPEG buffer size '" + path + "': " + e.what());
     }

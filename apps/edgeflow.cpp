@@ -37,6 +37,7 @@ struct InferOptions {
     std::size_t warmup = 0;
     std::size_t runs = 1;
     std::size_t topk = 5;
+    std::string expected_sha256;
 };
 
 /**
@@ -64,7 +65,7 @@ void PrintUsage(std::ostream& os) {
        << "Usage:\n"
        << "  edgeflow version\n"
        << "  edgeflow doctor [--model <path>]\n"
-       << "  edgeflow infer [--model <path>] --input <jpeg>\n"
+       << "  edgeflow infer [--model <path>] [--sha256 <hex>] --input <jpeg>\n"
        << "                 [--warmup <N>] [--runs <N>] [--topk <K>]\n"
        << "  edgeflow --help\n\n"
        << "Commands:\n"
@@ -73,6 +74,7 @@ void PrintUsage(std::ostream& os) {
        << "  infer    Run image inference and report latency\n\n"
        << "Infer options:\n"
        << "  --model <path>  RKNN model (default: built-in model path)\n"
+       << "  --sha256 <hex>  Expected 64-char hex SHA-256 of the model\n"
        << "  --input <jpeg>  Input JPEG image (required)\n"
        << "  --warmup <N>    Warmup iterations, N >= 0 (default: 0)\n"
        << "  --runs <N>      Timed iterations, N >= 1 (default: 1)\n"
@@ -225,6 +227,7 @@ int InferImage(const InferOptions& options) {
     edgeflow::RknnBackend backend;
     edgeflow::ModelConfig config;
     config.model_path = model_path;
+    config.expected_sha256 = options.expected_sha256;
     const auto load_start = std::chrono::steady_clock::now(); // ns
     status = backend.Load(config);
     const auto load_time = std::chrono::duration<double, std::milli>(
@@ -242,6 +245,7 @@ int InferImage(const InferOptions& options) {
         return kExitHealthFailed;
     }
     std::cout << "Model load: " << load_time.count() << " ms\n"
+              << "Model SHA-256: " << backend.model_sha256() << '\n'
               << "RKNN SDK: " << version.api_version
               << "\nDriver: " << version.drv_version << '\n';
     // 4. 输出 Tensor 数据
@@ -420,6 +424,16 @@ int RunInfer(int argc, char* argv[]) {
                 return kExitUsage;
             }
             value = argv[++i];
+        } else if (flag == "--sha256") {
+            if (!options.expected_sha256.empty()) {
+                std::cerr << "edgeflow infer: duplicate option: " << flag << '\n';
+                return kExitUsage;
+            }
+            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::cerr << "edgeflow infer: --sha256 requires a 64-character hex string\n";
+                return kExitUsage;
+            }
+            options.expected_sha256 = argv[++i];
         } else if (flag == "--warmup" || flag == "--runs" || flag == "--topk") {
             auto& value = (flag == "--warmup" ? warmup : (flag == "--runs" ? runs : topk));
             if (value.has_value()) {

@@ -59,6 +59,10 @@ check_exit 2 infer
 # 非法推理次数
 check_exit 2 infer --input a.jpg --runs 0
 
+# --sha256 缺少参数值或重复指定
+check_exit 2 infer --input a.jpg --sha256
+check_exit 2 infer --input a.jpg --sha256 aa --sha256 bb
+
 # 模型文件不存在
 check_exit 1 doctor --model "$tmp_dir/not_exist.rknn"
 

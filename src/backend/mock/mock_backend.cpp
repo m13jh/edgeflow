@@ -1,7 +1,7 @@
 #include "edgeflow/backend/mock_backend.h"
+#include "edgeflow/core/sha256.h"
 #include <charconv>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -76,32 +76,43 @@ Status MockBackend::Load(const ModelConfig& config) {
         if (config.model_path.empty()) {
             return Status::InvalidArgument("MockBackend: empty model path");
         }
-        if (!config.expected_sha256.empty()) {
-            return Status::Unsupported("MockBackend: SHA-256 verification is not implemented");
-        }
         MockOptions options;
         auto st = ParseOptions(config, options);
-        if (!st.ok())
+        if (!st.ok()) {
             return st;
+        }
+        std::string normalized_expected;
+        // 若传入了预期 SHA-256, 优先校验十六进制格式
+        if (!config.expected_sha256.empty()) {
+            st = NormalizeSha256Hex(config.expected_sha256, normalized_expected);
+            if (!st.ok()) {
+                return st;
+            }
+        }
         if (!spec_.forced_load_status.ok()) {
             return spec_.forced_load_status;
         }
+        // 计算真实文件或纯内存虚拟模型的 SHA-256 并执行完整性比对
+        std::string actual_sha256;
         if (spec_.check_model_file_exists) {
-            std::error_code ec;
-            const bool exists = std::filesystem::exists(config.model_path, ec);
-            if (ec) {
-                return Status::IoError("MockBackend: cannot stat model: " + ec.message());
+            // 函数内部做了文件校验, 这里不用再做
+            st = ComputeFileSha256Hex(config.model_path, actual_sha256);
+            if (!st.ok()) {
+                return st;
             }
-            if (!exists) {
-                return Status::NotFound("MockBackend: model not found: " + config.model_path);
+        } else if (!spec_.simulated_model_sha256.empty()) {
+            st = NormalizeSha256Hex(spec_.simulated_model_sha256, actual_sha256);
+            if (!st.ok()) {
+                return st;
             }
-            const bool regular = std::filesystem::is_regular_file(config.model_path, ec);
-            if (ec) {
-                return Status::IoError("MockBackend: cannot inspect model: " + ec.message());
-            }
-            if (!regular) {
-                return Status::InvalidArgument("MockBackend: model is not a regular file");
-            }
+        } else {
+            actual_sha256 = ComputeSha256Hex(config.model_path.data(), config.model_path.size());
+        }
+        if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
+            return Status::RuntimeError(
+                "MockBackend: model SHA-256 mismatch: expected " + normalized_expected +
+                ", got " + actual_sha256
+            );
         }
         auto new_inputs = spec_.input_descs;
         auto new_outputs = spec_.output_descs;
@@ -122,12 +133,13 @@ Status MockBackend::Load(const ModelConfig& config) {
         }
         input_descs_ = std::move(new_inputs);
         output_descs_ = std::move(new_outputs);
+        model_sha256_ = std::move(actual_sha256);
         fail_run_ = options.fail_run;
         run_count_ = 0;
         loaded_ = true;
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("MockBackend::Load: out of memory");
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error&) {
         return Status::RuntimeError("MockBackend::Load: invalid allocation size");
     }
@@ -136,6 +148,7 @@ Status MockBackend::Load(const ModelConfig& config) {
 void MockBackend::Reset() noexcept {
     input_descs_.clear();
     output_descs_.clear();
+    model_sha256_.clear();
     fail_run_ = false;
     run_count_ = 0;
     loaded_ = false;
@@ -213,7 +226,7 @@ Status MockBackend::Run(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
         ++run_count_;
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("MockBackend::Run: out of memory");
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error&) {
         return Status::RuntimeError("MockBackend::Run: invalid allocation size");
     }

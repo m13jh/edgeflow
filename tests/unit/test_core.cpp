@@ -2,6 +2,8 @@
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/image_io.h"
 #include "edgeflow/core/latency_stats.h"
+#include "edgeflow/core/process_probe.h"
+#include "edgeflow/core/sha256.h"
 #include "edgeflow/core/status.h"
 #include "edgeflow/core/system_probe.h"
 #include "edgeflow/postprocess/classification.h"
@@ -661,8 +663,10 @@ void TestMockBackendLifecycleAndErrorPaths() {
     ModelConfig config;
     CHECK(backend.Load(config).code() == ErrorCode::InvalidArgument);
     config.model_path = "virtual/mock.rknn";
+    config.expected_sha256 = "not_64_hex";
+    CHECK(backend.Load(config).code() == ErrorCode::InvalidArgument);
     config.expected_sha256 = std::string(64, 'a');
-    CHECK(backend.Load(config).code() == ErrorCode::Unsupported);
+    CHECK(backend.Load(config).code() == ErrorCode::RuntimeError);
     config.expected_sha256.clear();
 
     const auto check_option = [&](const char* key, const char* value) {
@@ -896,6 +900,273 @@ void TestMockBackendMultiOutputPolymorphism() {
         CHECK(dynamic_backend.OutputDescs().size() == 3);
 }
 
+/**
+ * RAII 临时目录管理类：用于在离线单测中模拟 fd 目录，析构时自动递归清理
+ */
+class ScopedTempDir {
+public:
+    explicit ScopedTempDir(const std::string& tag) {
+        const std::string dirname = "edgeflow_test_dir_" + tag + "_" + std::to_string(::getpid());
+        path_ = fs::temp_directory_path() / dirname;
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+        fs::create_directories(path_, ec);
+    }
+
+    ~ScopedTempDir() noexcept {
+        std::error_code ec;
+        fs::remove_all(path_, ec);
+    }
+
+    ScopedTempDir(const ScopedTempDir&) = delete;
+    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
+
+    const fs::path& path() const noexcept {
+        return path_;
+    }
+
+    void TouchEntry(const std::string& name) const {
+        std::ofstream out(path_ / name, std::ios::binary | std::ios::trunc);
+    }
+
+private:
+    fs::path path_;
+};
+
+/**
+ * RAII 管道句柄守卫：确保测试异常退出时也不会泄漏内核 pipe fd
+ */
+class ScopedPipe {
+public:
+    ScopedPipe() noexcept = default;
+    ~ScopedPipe() noexcept {
+        CloseAll();
+    }
+    ScopedPipe(const ScopedPipe&) = delete;
+    ScopedPipe& operator=(const ScopedPipe&) = delete;
+
+    bool Open() noexcept {
+        CloseAll();
+        return ::pipe(fds_) == 0;
+    }
+
+    void CloseAll() noexcept {
+        for (int& fd : fds_) {
+            if (fd >= 0) {
+                (void)::close(fd);
+                fd = -1;
+            }
+        }
+    }
+
+private:
+    int fds_[2] = { -1, -1 };
+};
+
+/** 测试 FIPS 180-4 标准向量、流式分块一致性、十六进制规范化及文件/MockBackend 校验。 */
+void TestSha256AndFileVerification() {
+    using namespace edgeflow;
+
+    // 1. NIST FIPS 180-4 标准测试向量（空串、"abc" 及 56 字节跨双块填充边界）
+    CHECK(
+        ComputeSha256Hex("", 0) ==
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    CHECK(
+        ComputeSha256Hex("abc", 3) ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    const std::string msg_56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    CHECK(msg_56.size() == 56U);
+    CHECK(
+        ComputeSha256Hex(msg_56.data(), msg_56.size()) ==
+        "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+    );
+    // 非法空指针但非零长度保护
+    CHECK(ComputeSha256Hex(nullptr, 4).empty());
+
+    // 2. 流式增量 Update（逐字节 / 7 字节步长）、Finalize 幂等与 Reset 复用
+    std::vector<std::uint8_t> pattern(300);
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        pattern[i] = static_cast<std::uint8_t>((i * 131U + 17U) & 0xffU);
+    }
+    const std::string one_shot = ComputeSha256Hex(pattern.data(), pattern.size());
+
+    Sha256 byte_by_byte;
+    for (std::uint8_t b : pattern) {
+        byte_by_byte.Update(&b, 1);
+    }
+    const std::string stream_1 = byte_by_byte.FinalizeHex();
+    const std::string stream_1_again = byte_by_byte.FinalizeHex();
+    CHECK(stream_1 == one_shot);
+    CHECK(stream_1_again == one_shot);
+    // Finalize 之后继续 Update 应被忽略，直到显式 Reset
+    byte_by_byte.Update("x", 1);
+    CHECK(byte_by_byte.FinalizeHex() == one_shot);
+    byte_by_byte.Reset();
+    byte_by_byte.Update("abc", 3);
+    CHECK(
+        byte_by_byte.FinalizeHex() ==
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+
+    Sha256 step_7;
+    for (std::size_t offset = 0; offset < pattern.size(); offset += 7) {
+        const std::size_t chunk = std::min<std::size_t>(7, pattern.size() - offset);
+        step_7.Update(pattern.data() + offset, chunk);
+    }
+    CHECK(step_7.FinalizeHex() == one_shot);
+
+    // 3. NormalizeSha256Hex：大小写转换、自引用安全与非法格式拦截
+    std::string normalized = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    CHECK(NormalizeSha256Hex(normalized, normalized).ok());
+    CHECK(normalized == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    CHECK(NormalizeSha256Hex("", normalized).code() == ErrorCode::InvalidArgument);
+    CHECK(normalized.empty());
+    CHECK(NormalizeSha256Hex(std::string(63, 'a'), normalized).code() == ErrorCode::InvalidArgument);
+    CHECK(NormalizeSha256Hex(std::string(65, 'a'), normalized).code() == ErrorCode::InvalidArgument);
+    CHECK(NormalizeSha256Hex(std::string(63, 'a') + "g", normalized).code() == ErrorCode::InvalidArgument);
+
+    // 4. ComputeFileSha256Hex：错误路径与跨 64 KiB 分块大文件流式校验
+    std::string file_hex;
+    CHECK(ComputeFileSha256Hex("", file_hex).code() == ErrorCode::InvalidArgument);
+    CHECK(ComputeFileSha256Hex("/tmp/edgeflow_missing_sha256_file.bin", file_hex).code() == ErrorCode::NotFound);
+    CHECK(ComputeFileSha256Hex("/tmp", file_hex).code() == ErrorCode::InvalidArgument);
+
+    std::vector<std::uint8_t> large_bytes(70000);
+    for (std::size_t i = 0; i < large_bytes.size(); ++i) {
+        large_bytes[i] = static_cast<std::uint8_t>((i * 73U + 5U) & 0xffU);
+    }
+    const std::string expected_large_hex = ComputeSha256Hex(large_bytes.data(), large_bytes.size());
+    ScopedTempFile large_file("sha256_70k", large_bytes);
+    CHECK(ComputeFileSha256Hex(large_file.path(), file_hex).ok());
+    CHECK(file_hex == expected_large_hex);
+
+    // 5. MockBackend 真实文件与纯内存模拟 SHA-256 校验（含大写兼容）
+    std::string upper_large_hex = expected_large_hex;
+    std::transform(upper_large_hex.begin(), upper_large_hex.end(), upper_large_hex.begin(), [](unsigned char c) {
+        return static_cast<char>((c >= 'a' && c <= 'f') ? (c - 'a' + 'A') : c);
+    });
+    MockBackendSpec file_spec;
+    file_spec.check_model_file_exists = true;
+    MockBackend file_backend(file_spec);
+    ModelConfig file_cfg;
+    file_cfg.model_path = large_file.path();
+    file_cfg.expected_sha256 = upper_large_hex;
+    CHECK(file_backend.Load(file_cfg).ok());
+    CHECK(file_backend.model_sha256() == expected_large_hex);
+    file_cfg.expected_sha256.back() = (expected_large_hex.back() == '0' ? '1' : '0');
+    CHECK(file_backend.Load(file_cfg).code() == ErrorCode::RuntimeError);
+    // 强保证：校验失败后原已加载状态与哈希保持不变
+    CHECK(file_backend.IsLoaded());
+    CHECK(file_backend.model_sha256() == expected_large_hex);
+
+    MockBackendSpec sim_spec;
+    sim_spec.simulated_model_sha256 = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
+    MockBackend sim_backend(sim_spec);
+    ModelConfig sim_cfg;
+    sim_cfg.model_path = "virtual/model.rknn";
+    sim_cfg.expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    CHECK(sim_backend.Load(sim_cfg).ok());
+    CHECK(sim_backend.model_sha256() == sim_cfg.expected_sha256);
+    sim_backend.Reset();
+    CHECK(sim_backend.model_sha256().empty());
+}
+
+/** 测试 ProcessProbe 离线解析、负向差值计算及真实 /proc/self 句柄泄漏检测。 */
+void TestProcessProbeAndFdLeakDetection() {
+    using namespace edgeflow;
+
+    ProcessSample sample;
+    CHECK(ProcessProbe::CollectFromPaths("", "/proc/self/fd", sample).code() == ErrorCode::InvalidArgument);
+    CHECK(ProcessProbe::CollectFromPaths("/proc/self/status", "", sample).code() == ErrorCode::InvalidArgument);
+    CHECK(ProcessProbe::CollectFromPaths("/tmp/edgeflow_no_such_status", "/proc/self/fd", sample).code() == ErrorCode::IoError);
+
+    // 1. 构造离线伪造 status 文件与模拟 fd 目录
+    ScopedTempDir fake_fd_dir("fake_fds");
+    fake_fd_dir.TouchEntry("0");
+    fake_fd_dir.TouchEntry("1");
+    fake_fd_dir.TouchEntry("2");
+    fake_fd_dir.TouchEntry("15");
+    fake_fd_dir.TouchEntry("01");    // 前导 0 非标准 fd 名，应忽略
+    fake_fd_dir.TouchEntry("notes"); // 非数字文件名，应忽略
+
+    const std::string valid_status_text =
+        "Name:\tedgeflow\n"
+        "VmPeak:\t   16384 kB\n"
+        "VmHWM:\t    8192 kB\n"
+        "VmRSS:\t    4096 kB\n"
+        "Threads:\t1\n";
+    ScopedTempFile valid_status(
+        "status_ok",
+        std::vector<std::uint8_t>(valid_status_text.begin(), valid_status_text.end())
+    );
+    const auto parsed_status = ProcessProbe::CollectFromPaths(
+        valid_status.path(), fake_fd_dir.path().string(), sample
+    );
+    CHECK(parsed_status.ok());
+    if (parsed_status.ok()) {
+        CHECK(sample.vm_rss_kib == 4096U);
+        CHECK(sample.vm_hwm_kib == 8192U);
+        CHECK(sample.open_fds == 4U);
+    }
+
+    // 缺少 VmHWM、单位错误、数值非法均应返回 IoError
+    for (const std::string& bad_text : {
+             std::string("VmRSS:\t 4096 kB\n"),
+             std::string("VmRSS:\t 4096 MB\nVmHWM:\t 8192 kB\n"),
+             std::string("VmRSS:\t 4096 kB extra\nVmHWM:\t 8192 kB\n"),
+             std::string("VmRSS:\t not_num kB\nVmHWM:\t 8192 kB\n"),
+         }) {
+        ScopedTempFile bad_status(
+            "status_bad",
+            std::vector<std::uint8_t>(bad_text.begin(), bad_text.end())
+        );
+        CHECK(
+            ProcessProbe::CollectFromPaths(bad_status.path(), fake_fd_dir.path().string(), sample).code() ==
+            ErrorCode::IoError
+        );
+    }
+
+    // 2. 有符号差值计算（验证压测后 RSS 下降或 FD 减少时不会无符号下溢）
+    const ProcessSample before_mock{ 2048U, 6000U, 10U };
+    const ProcessSample after_mock{ 1948U, 5800U, 8U };
+    const ProcessDelta mock_delta = ProcessProbe::ComputeDelta(before_mock, after_mock);
+    CHECK(mock_delta.vm_rss_delta_kib == -100);
+    CHECK(mock_delta.peak_vm_hwm_kib == 6000U);
+    CHECK(mock_delta.open_fds_delta == -2);
+
+    // 3. 真实 /proc/self 采样与 ::pipe 双句柄增减精确检测（验证已扣除采样器自身 dirfd）
+    ProcessSample before{}, during{}, after{};
+    const auto before_st = ProcessProbe::CollectSelf(before);
+    CHECK(before_st.ok());
+    if (!before_st.ok()) {
+        return;
+    }
+    CHECK(before.vm_rss_kib > 0U);
+    CHECK(before.vm_hwm_kib >= before.vm_rss_kib);
+    CHECK(before.open_fds >= 3U);
+
+    ScopedPipe test_pipe;
+    CHECK(test_pipe.Open());
+    const auto during_st = ProcessProbe::CollectSelf(during);
+    CHECK(during_st.ok());
+    if (during_st.ok()) {
+        CHECK(during.open_fds == before.open_fds + 2U);
+        CHECK(ProcessProbe::ComputeDelta(before, during).open_fds_delta == 2);
+    }
+
+    test_pipe.CloseAll();
+    const auto after_st = ProcessProbe::CollectSelf(after);
+    CHECK(after_st.ok());
+    if (after_st.ok()) {
+        const ProcessDelta real_delta = ProcessProbe::ComputeDelta(before, after);
+        CHECK(after.open_fds == before.open_fds);
+        CHECK(real_delta.open_fds_delta == 0);
+        CHECK(real_delta.peak_vm_hwm_kib >= before.vm_hwm_kib);
+    }
+}
+
 } // namespace
 
 /**
@@ -912,6 +1183,8 @@ int main() {
     TestMockBackendLifecycleAndErrorPaths();
     TestMockBackendFaultInjectionAndStrongGuarantee();
     TestMockBackendMultiOutputPolymorphism();
+    TestSha256AndFileVerification();
+    TestProcessProbeAndFdLeakDetection();
 
     if (g_failures == 0) {
         std::cout << "[PASS] all edgeflow_unit_tests passed\n";

@@ -154,7 +154,7 @@ Status Tensor::Allocate(TensorDesc desc, Tensor& out) {
             return Status::InvalidArgument("Unsupported tensor dtype");
         }
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("Failed to allocate tensor storage");
+        return Status::RuntimeError("out of memory");
     }
     tmp.desc_ = std::move(desc);
     tmp.byte_size_ = bytes;

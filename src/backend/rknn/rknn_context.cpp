@@ -1,5 +1,6 @@
 #include "edgeflow/backend/rknn_context.h"
 #include "edgeflow/backend/tensor.h"
+#include "edgeflow/core/sha256.h"
 #include "edgeflow/core/status.h"
 #include "rknn_api.h"
 #include <algorithm>
@@ -480,9 +481,11 @@ RknnContext::~RknnContext() noexcept {
 RknnContext::RknnContext(RknnContext&& other) noexcept
     : handle_(std::exchange(other.handle_, 0)),
       input_attrs_(std::move(other.input_attrs_)),
-      output_attrs_(std::move(other.output_attrs_)) {
+      output_attrs_(std::move(other.output_attrs_)),
+      model_sha256_(std::move(other.model_sha256_)) {
     other.input_attrs_.clear();
     other.output_attrs_.clear();
+    other.model_sha256_.clear();
 }
 
 /**
@@ -494,6 +497,8 @@ RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
         handle_ = std::exchange(other.handle_, 0);
         input_attrs_ = std::move(other.input_attrs_);
         output_attrs_ = std::move(other.output_attrs_);
+        model_sha256_ = std::move(other.model_sha256_);
+        other.model_sha256_.clear();
         other.input_attrs_.clear();
         other.output_attrs_.clear();
     }
@@ -510,16 +515,25 @@ void RknnContext::Reset() noexcept {
     }
     input_attrs_.clear();
     output_attrs_.clear();
+    model_sha256_.clear();
 }
 
 /**
  * 校验并加载指定路径的 RKNN 模型, 初始化上下文并缓存输入输出张量属性
  */
-Status RknnContext::LoadFromFile(const std::string& model_path) {
+Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256) {
     if (model_path.empty()) {
         return Status::InvalidArgument("model path must not be empty");
     }
     try {
+        // 0. 若调用方指定了预期 SHA-256, 在触碰磁盘之前先快速校验十六进制格式
+        std::string normalized_expected;
+        if (!expected_sha256.empty()) {
+            Status sha_status = NormalizeSha256Hex(expected_sha256, normalized_expected);
+            if (!sha_status.ok()) {
+                return sha_status;
+            }
+        }
         const fs::path path(model_path);
         std::error_code ec;
         // 1. 判断是否存在
@@ -561,7 +575,12 @@ Status RknnContext::LoadFromFile(const std::string& model_path) {
         if (in.gcount() != read_size) {
             return Status::IoError("short read while loading model: " + model_path);
         }
-        // 5. 初始化模型
+        // 5. 直接在已读入内存的 model_bytes 上计算 SHA-256, 零额外磁盘 I/O，无 TOCTOU 竞态, 不匹配则在 rknn_init 前拦截
+        std::string actual_sha256 = ComputeSha256Hex(model_bytes.data(), model_bytes.size());
+        if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
+            return Status::RuntimeError("model SHA-256 mismatch: expected " + normalized_expected + ", got " + actual_sha256);
+        }
+        // 6. 初始化模型
         rknn_context new_ctx = 0;
         const int ret = rknn_init(&new_ctx, model_bytes.data(), static_cast<std::uint32_t>(model_bytes.size()), 0, nullptr);
         if (ret != RKNN_SUCC) {
@@ -573,17 +592,18 @@ Status RknnContext::LoadFromFile(const std::string& model_path) {
         if (new_ctx == 0) {
             return Status::RuntimeError("rknn_init returned RKNN_SUCC but context is zero");
         }
-        // 6. 转换为自己的 RknnContext 类型管理
+        // 7. 转换为自己的 RknnContext 类型管理
         RknnContext candidate;
         candidate.handle_ = static_cast<std::uint64_t>(new_ctx);
         Status status = QueryAllTensorAttrs(new_ctx, candidate.input_attrs_, candidate.output_attrs_);
         if (!status.ok()) {
             return status;
         }
+        candidate.model_sha256_ = std::move(actual_sha256);
         *this = std::move(candidate);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("out of memory while loading RKNN model: " + model_path);
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error& e) {
         return Status::RuntimeError("invalid allocation while loading RKNN model: " + std::string(e.what()));
     }
@@ -721,7 +741,7 @@ Status RknnContext::RunRgbUint8(
         outputs = std::move(new_outputs);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("RunRgbUint8: out of memory");
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error& e) {
         return Status::RuntimeError("RunRgbUint8: allocation failed: " + std::string(e.what()));
     }
@@ -837,7 +857,7 @@ Status RknnContext::RunTensors(
         outputs = std::move(new_outputs);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("RunTensors: out of memory");
+        return Status::RuntimeError("out of memory");
     } catch (const std::length_error& e) {
         return Status::RuntimeError("RunTensors: allocation failed: " + std::string(e.what()));
     }

@@ -16,6 +16,7 @@ struct MockBackendSpec {
         { "output", { 1, 1001 }, DataType::Float32, TensorFormat::Undefined }
     };
     bool check_model_file_exists = false;     // 是否检查模型文件存在
+    std::string simulated_model_sha256 = "";  // 纯内存虚拟模型的模拟 SHA-256, 为空时默认对 model_path 计算
     Status forced_load_status = Status::Ok(); // 强制的加载状态
     Status forced_run_status = Status::Ok();
 };
@@ -51,6 +52,13 @@ public:
         return run_count_;
     }
 
+    /**
+     * 获取已加载虚拟或真实模型的 64 位小写 SHA-256
+     */
+    const std::string& model_sha256() const noexcept {
+        return model_sha256_;
+    }
+
 private:
     MockBackendSpec spec_;
     bool loaded_ = false;
@@ -58,6 +66,7 @@ private:
     std::size_t run_count_ = 0;
     std::vector<TensorDesc> input_descs_;
     std::vector<TensorDesc> output_descs_;
+    std::string model_sha256_;
 };
 
 } // namespace edgeflow
