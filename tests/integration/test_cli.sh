@@ -63,6 +63,23 @@ check_exit 2 infer --input a.jpg --runs 0
 check_exit 2 infer --input a.jpg --sha256
 check_exit 2 infer --input a.jpg --sha256 aa --sha256 bb
 
+# infer 检测模式参数校验（--task / --conf-thres / --iou-thres）
+check_exit 2 infer --input a.jpg --task
+check_exit 2 infer --input a.jpg --task segment
+check_exit 2 infer --input a.jpg --task auto --task detect
+check_exit 2 infer --input a.jpg --conf-thres
+check_exit 2 infer --input a.jpg --conf-thres 0
+check_exit 2 infer --input a.jpg --conf-thres -0.1
+check_exit 2 infer --input a.jpg --conf-thres 1.1
+check_exit 2 infer --input a.jpg --conf-thres abc
+check_exit 2 infer --input a.jpg --conf-thres nan
+check_exit 2 infer --input a.jpg --conf-thres 0.3 --conf-thres 0.5
+check_exit 2 infer --input a.jpg --iou-thres
+check_exit 2 infer --input a.jpg --iou-thres -0.1
+check_exit 2 infer --input a.jpg --iou-thres 1.1
+check_exit 2 infer --input a.jpg --iou-thres inf
+check_exit 2 infer --input a.jpg --iou-thres 0.4 --iou-thres 0.5
+
 # bench 子命令帮助与非法参数检查
 check_exit 0 bench --help
 check_exit 0 bench rknn --help
@@ -76,6 +93,40 @@ check_exit 2 bench rknn --output
 
 # 模型文件不存在
 check_exit 1 doctor --model "$tmp_dir/not_exist.rknn"
+
+# 若当前二进制启用了 RKNN 且板端存在模型与 NPU 设备，补充端到端分类/检测模式回归验证
+rknn_enabled=0
+if "$EDGEFLOW" version | grep -q "^RKNN backend: ON$"; then
+    rknn_enabled=1
+fi
+repo_root=$(cd "$(dirname "$0")/../.." && pwd)
+default_model="/usr/share/model/RK3576/mobilenet_v1.rknn"
+dog_jpg="/usr/share/model/dog_224x224.jpg"
+if [ "$rknn_enabled" -eq 1 ] && [ -r "$default_model" ] && [ -r "$dog_jpg" ] && [ -r /dev/dri/renderD129 ] && [ -w /dev/dri/renderD129 ]; then
+    cls_out=$("$EDGEFLOW" infer --model "$default_model" --input "$dog_jpg")
+    if echo "$cls_out" | grep -q "^---- Top5 ----$"; then
+        echo "[PASS] edgeflow infer auto-detected classify mode for mobilenet_v1"
+    else
+        echo "[FAIL] edgeflow infer missing '---- Top5 ----' for mobilenet_v1" >&2
+        failures=$((failures + 1))
+    fi
+fi
+
+yolo_model="$repo_root/models/yolov8n.rknn"
+bus_jpg="$repo_root/models/bus.jpg"
+if [ "$rknn_enabled" -eq 1 ] && [ -r "$yolo_model" ] && [ -r "$bus_jpg" ] && [ -r /dev/dri/renderD129 ] && [ -w /dev/dri/renderD129 ]; then
+    check_exit 0 infer --model "$yolo_model" --input "$bus_jpg"
+    check_exit 0 infer --model "$yolo_model" --input "$bus_jpg" --task detect --conf-thres 0.25 --iou-thres 0.45
+    check_exit 1 infer --model "$yolo_model" --input "$bus_jpg" --task classify
+    yolo_out=$("$EDGEFLOW" infer --model "$yolo_model" --input "$bus_jpg")
+    if echo "$yolo_out" | grep -q "^---- Detections ([1-9][0-9]*) ----$" && echo "$yolo_out" | grep -q " - bus (id=5) \["; then
+        echo "[PASS] edgeflow infer auto-detected yolov8n and found bus (id=5)"
+    else
+        echo "[FAIL] edgeflow infer detection output unexpected for yolov8n + bus.jpg" >&2
+        echo "$yolo_out" >&2
+        failures=$((failures + 1))
+    fi
+fi
 
 # 4. 汇总测试结果
 if [ "$failures" -eq 0 ]; then

@@ -125,6 +125,7 @@ public:
 
     /**
      * 返回智能指针内部管理的原始指针
+     * 不关心元素类型, 按字节透传给底层 C 接口的地方使用
      */
     const void* RawData() const noexcept {
         return data_.get();

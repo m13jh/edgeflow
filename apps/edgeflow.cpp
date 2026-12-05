@@ -2,6 +2,7 @@
 #include "edgeflow/core/latency_stats.h"
 #include "edgeflow/metrics/benchmark.h"
 #include "edgeflow/postprocess/classification.h"
+#include "edgeflow/postprocess/detection.h"
 #include <charconv>
 #include <cstdint>
 #include <fstream>
@@ -19,8 +20,11 @@
 #include "edgeflow/core/image_io.h"
 #include "edgeflow/core/system_probe.h"
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <iomanip>
 #include <iostream>
 #include <ratio>
@@ -41,6 +45,9 @@ struct InferOptions {
     std::size_t runs = 1;
     std::size_t topk = 5;
     std::string expected_sha256;
+    std::string task = "auto";
+    float conf_thres = 0.25f; // 置信度阈值
+    float iou_thres = 0.45f;
 };
 
 // bench rknn 命令行参数结构体
@@ -71,6 +78,27 @@ bool ParseSize(std::string_view text, std::size_t& out) {
     return true;
 }
 
+bool IsValidInferTask(std::string_view task) noexcept {
+    return task == "auto" || task == "classify" || task == "detect";
+}
+
+/**
+ * 严格解析有限浮点数, 拒绝前后空白、尾随非法字符、溢出及 NaN/Inf
+ */
+bool ParseFloat(const char* text, float& out) noexcept {
+    if (text == nullptr || text[0] == '\0' || std::isspace(static_cast<unsigned char>(text[0])) != 0) {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0' || errno == ERANGE || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
 /**
  * 打印 edgeflow 命令行帮助信息与退出码说明
  */
@@ -80,6 +108,7 @@ void PrintUsage(std::ostream& os) {
        << "  edgeflow version\n"
        << "  edgeflow doctor [--model <path>]\n"
        << "  edgeflow infer [--model <path>] [--sha256 <hex>] --input <jpeg>\n"
+       << "                 [--task <auto|classify|detect>] [--conf-thres <float>] [--iou-thres <float>]\n"
        << "                 [--warmup <N>] [--runs <N>] [--topk <K>]\n"
        << "  edgeflow bench rknn [--model <path>] [--sha256 <hex>] [--input <jpeg>]\n"
        << "                      [--core-mask <auto|0|1|0_1>]\n"
@@ -96,7 +125,10 @@ void PrintUsage(std::ostream& os) {
        << "  --input <jpeg>  Input JPEG image (required)\n"
        << "  --warmup <N>    Warmup iterations, N >= 0 (default: 0)\n"
        << "  --runs <N>      Timed iterations, N >= 1 (default: 1)\n"
-       << "  --topk <K>      Number of predictions for single output, K >= 1 (default: 5)\n\n"
+       << "  --topk <K>      Number of predictions for single output, K >= 1 (default: 5)\n"
+       << "  --task <mode>   Postprocess task: auto, classify, detect (default: auto)\n"
+       << "  --conf-thres <F> Detection confidence threshold in (0.0, 1.0] (default: 0.25)\n"
+       << "  --iou-thres <F>  Detection NMS IoU threshold in [0.0, 1.0] (default: 0.45)\n\n"
        << "Bench rknn options:\n"
        << "  --model <path>             RKNN model (default: built-in model path)\n"
        << "  --sha256 <hex>             Expected 64-char hex SHA-256 of the model\n"
@@ -154,6 +186,36 @@ int RunDoctor(const std::string& model_path) {
 }
 
 #if EDGEFLOW_WITH_RKNN
+
+enum class ResolvedInferTask {
+    Classify,
+    Detect,
+    Summary,
+};
+
+/**
+ * 根据 --task 与模型输出张量布局判定后处理任务类型
+ */
+ResolvedInferTask ResolveInferTask(
+    std::string_view requested_task,
+    const std::vector<edgeflow::Tensor>& output_tensors
+) noexcept {
+    if (requested_task == "detect") {
+        return ResolvedInferTask::Detect;
+    }
+    if (requested_task == "classify") {
+        return ResolvedInferTask::Classify;
+    }
+    // requested_task == "auto"
+    if (output_tensors.size() == 6 || output_tensors.size() == 9 ||
+        (output_tensors.size() == 1 && output_tensors[0].Desc().dims.size() == 3)) {
+        return ResolvedInferTask::Detect;
+    }
+    if (output_tensors.size() == 1 && output_tensors[0].Desc().dims.size() == 2) {
+        return ResolvedInferTask::Classify;
+    }
+    return ResolvedInferTask::Summary;
+}
 
 /**
  * 格式化打印单个 RKNN 输入或输出张量的维度、数据类型、量化参数与内存对齐属性
@@ -361,10 +423,18 @@ int InferImage(const InferOptions& options) {
             return kExitHealthFailed;
         }
     }
+    // 根据 --task 与输出张量布局路由到 classify / detect / summary
+    const ResolvedInferTask resolved_task = ResolveInferTask(options.task, output_tensors);
     std::vector<edgeflow::ClassPrediction> predictions;
+    std::vector<edgeflow::Detection> detections;
     // 单输出分支: 从 Tensor 拷贝出 std::vector<float>
     // 兼容原有 TopKPredictions 接口, 并捕获内存异常
-    if (output_tensors.size() == 1) {
+    if (resolved_task == ResolvedInferTask::Classify) {
+        if (output_tensors.size() != 1) {
+            std::cerr << "edgeflow infer: --task classify requires exactly 1 output tensor, got "
+                      << output_tensors.size() << '\n';
+            return kExitHealthFailed;
+        }
         const auto& tensor = output_tensors.front();
         const auto* values = tensor.Data<float>();
         const auto count = tensor.Desc().NumElements();
@@ -382,6 +452,26 @@ int InferImage(const InferOptions& options) {
             return kExitHealthFailed;
         } catch (const std::bad_alloc&) {
             std::cerr << "edgeflow infer: cannot allocate classification results\n";
+            return kExitHealthFailed;
+        }
+    } else if (resolved_task == ResolvedInferTask::Detect) {
+        edgeflow::DetectionConfig det_config;
+        det_config.input_width = static_cast<std::uint32_t>(image.width);
+        det_config.input_height = static_cast<std::uint32_t>(image.height);
+        det_config.conf_threshold = options.conf_thres;
+        det_config.nms_iou_threshold = options.iou_thres;
+        try {
+            status = edgeflow::DecodeYoloV8(output_tensors, det_config, detections);
+            if (!status.ok()) {
+                std::cerr << "edgeflow infer: detection postprocess failed: "
+                          << status.message() << '\n';
+                return kExitHealthFailed;
+            }
+        } catch (const std::length_error&) {
+            std::cerr << "edgeflow infer: detection output is too large\n";
+            return kExitHealthFailed;
+        } catch (const std::bad_alloc&) {
+            std::cerr << "edgeflow infer: cannot allocate detection results\n";
             return kExitHealthFailed;
         }
     }
@@ -405,7 +495,7 @@ int InferImage(const InferOptions& options) {
                   << "FPS: " << stats.throughput_fps << '\n';
     }
     // 11. 打印分类结果
-    if (output_tensors.size() == 1) {
+    if (resolved_task == ResolvedInferTask::Classify) {
         std::cout << "---- Top" << predictions.size() << " ----\n"
                   << std::fixed << std::setprecision(6);
         for (const auto& prediction : predictions) {
@@ -413,6 +503,17 @@ int InferImage(const InferOptions& options) {
                       << " - "
                       << prediction.class_id
                       << '\n';
+        }
+    } else if (resolved_task == ResolvedInferTask::Detect) {
+        std::cout << "---- Detections (" << detections.size() << ") ----\n"
+                  << std::fixed;
+        for (const auto& det : detections) {
+            std::cout << std::setprecision(6) << det.score
+                      << " - " << edgeflow::CocoClassName(det.class_id)
+                      << " (id=" << det.class_id << ") ["
+                      << std::setprecision(1)
+                      << det.x1 << ", " << det.y1 << ", "
+                      << det.x2 << ", " << det.y2 << "]\n";
         }
     } else {
         // 多输出张量摘要打印分支
@@ -579,6 +680,9 @@ int RunInfer(int argc, char* argv[]) {
     std::optional<std::size_t> warmup;
     std::optional<std::size_t> runs;
     std::optional<std::size_t> topk;
+    std::optional<std::string> task;
+    std::optional<float> conf_thres;
+    std::optional<float> iou_thres;
     for (int i = 2; i < argc; ++i) {
         const std::string_view flag(argv[i]);
         if (flag == "--model" || flag == "--input") {
@@ -622,6 +726,46 @@ int RunInfer(int argc, char* argv[]) {
                 return kExitUsage;
             }
             value = parsed;
+        } else if (flag == "--task") {
+            if (task.has_value()) {
+                std::cerr << "edgeflow infer: duplicate option: --task\n";
+                return kExitUsage;
+            }
+            if (i + 1 == argc || !IsValidInferTask(argv[i + 1])) {
+                std::cerr << "edgeflow infer: --task must be one of: auto, classify, detect\n";
+                return kExitUsage;
+            }
+            task = argv[++i];
+        } else if (flag == "--conf-thres") {
+            if (conf_thres.has_value()) {
+                std::cerr << "edgeflow infer: duplicate option: --conf-thres\n";
+                return kExitUsage;
+            }
+            if (i + 1 == argc) {
+                std::cerr << "edgeflow infer: --conf-thres requires a float in (0.0, 1.0]\n";
+                return kExitUsage;
+            }
+            float parsed = 0.0f;
+            if (!ParseFloat(argv[++i], parsed) || parsed <= 0.0f || parsed > 1.0f) {
+                std::cerr << "edgeflow infer: --conf-thres must be a finite float in (0.0, 1.0]\n";
+                return kExitUsage;
+            }
+            conf_thres = parsed;
+        } else if (flag == "--iou-thres") {
+            if (iou_thres.has_value()) {
+                std::cerr << "edgeflow infer: duplicate option: --iou-thres\n";
+                return kExitUsage;
+            }
+            if (i + 1 == argc) {
+                std::cerr << "edgeflow infer: --iou-thres requires a float in [0.0, 1.0]\n";
+                return kExitUsage;
+            }
+            float parsed = 0.0f;
+            if (!ParseFloat(argv[++i], parsed) || parsed < 0.0f || parsed > 1.0f) {
+                std::cerr << "edgeflow infer: --iou-thres must be a finite float in [0.0, 1.0]\n";
+                return kExitUsage;
+            }
+            iou_thres = parsed;
         } else {
             std::cerr << "edgeflow infer: unknown argument: " << flag << '\n';
             return kExitUsage;
@@ -634,6 +778,9 @@ int RunInfer(int argc, char* argv[]) {
     options.warmup = warmup.value_or(options.warmup);
     options.runs = runs.value_or(options.runs);
     options.topk = topk.value_or(options.topk);
+    options.task = task.value_or(options.task);
+    options.conf_thres = conf_thres.value_or(options.conf_thres);
+    options.iou_thres = iou_thres.value_or(options.iou_thres);
 #if EDGEFLOW_WITH_RKNN
     if (options.model_path.empty()) {
         options.model_path = edgeflow::SystemProbe::kDefaultModelPath;
