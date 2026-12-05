@@ -9,6 +9,7 @@
 #include "edgeflow/core/system_probe.h"
 #include "edgeflow/metrics/benchmark.h"
 #include "edgeflow/postprocess/classification.h"
+#include "edgeflow/postprocess/detection.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1259,6 +1260,262 @@ void TestRunBenchmarkAndJsonReport() {
     CHECK(RunBenchmark(backend, inputs, opts, report).code() == ErrorCode::RuntimeError);
 }
 
+/** 测试 COCO 类别映射、IoU 交并比计算与贪心 NMS（同类别抑制 / 跨类别保留 / 异常拦截）。 */
+void TestDetectionIoUAndNms() {
+    using namespace edgeflow;
+
+    // 1. COCO 类别名称查询与越界兜底
+    CHECK(std::string(CocoClassName(0)) == "person");
+    CHECK(std::string(CocoClassName(5)) == "bus");
+    CHECK(std::string(CocoClassName(16)) == "dog");
+    CHECK(std::string(CocoClassName(79)) == "toothbrush");
+    CHECK(std::string(CocoClassName(80)) == "unknown");
+    CHECK(std::string(CocoClassName(9999)) == "unknown");
+
+    // 2. ComputeIoU：完全重合、不相交、贴边、精确重叠与零面积退化框
+    const Detection box_a{ 0, 0.9f, 0.0f, 0.0f, 10.0f, 10.0f };
+    const Detection box_same{ 0, 0.8f, 0.0f, 0.0f, 10.0f, 10.0f };
+    const Detection box_disjoint{ 0, 0.8f, 20.0f, 20.0f, 30.0f, 30.0f };
+    const Detection box_touch{ 0, 0.8f, 10.0f, 0.0f, 20.0f, 10.0f };
+    const Detection box_half{ 0, 0.8f, 5.0f, 0.0f, 15.0f, 10.0f };
+    const Detection box_zero{ 0, 0.8f, 5.0f, 5.0f, 5.0f, 5.0f };
+
+    CHECK(std::fabs(ComputeIoU(box_a, box_same) - 1.0f) < 1e-6f);
+    CHECK(ComputeIoU(box_a, box_disjoint) == 0.0f);
+    CHECK(ComputeIoU(box_a, box_touch) == 0.0f);
+    // 交集 5*10=50, 并集 100+100-50=150 -> IoU = 1/3
+    CHECK(std::fabs(ComputeIoU(box_a, box_half) - (1.0f / 3.0f)) < 1e-5f);
+    CHECK(ComputeIoU(box_a, box_zero) == 0.0f);
+
+    // 3. NonMaxSuppression 参数与非法候选框拦截
+    std::vector<Detection> out;
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    CHECK(NonMaxSuppression({}, -0.1f, 10, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({}, 1.1f, 10, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({}, qnan, 10, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({}, inf, 10, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({}, 0.45f, 0, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({ { 0, 0.9f, 20.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() ==
+          ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({ { 0, qnan, 0.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() ==
+          ErrorCode::InvalidArgument);
+
+    // 空候选集正常返回 Ok
+    CHECK(NonMaxSuppression({}, 0.45f, 10, false, out).ok());
+    CHECK(out.empty());
+
+    // 4. 类别感知 NMS vs 跨类别 NMS + 同分确定性排序 + max_detections 截断
+    const std::vector<Detection> candidates = {
+        { 5, 0.80f, 0.0f, 0.0f, 100.0f, 100.0f },   // bus, 与 class 0 高度重叠
+        { 0, 0.90f, 2.0f, 2.0f, 102.0f, 102.0f },   // person 最高分
+        { 0, 0.70f, 5.0f, 5.0f, 105.0f, 105.0f },   // person 冗余框，应被抑制
+        { 2, 0.80f, 300.0f, 300.0f, 400.0f, 400.0f } // car, 与 bus 同分 0.80，按 class_id 升序排在 bus 前
+    };
+    CHECK(NonMaxSuppression(candidates, 0.45f, 10, false, out).ok());
+    CHECK(out.size() == 3U);
+    if (out.size() == 3U) {
+        CHECK(out[0].class_id == 0U && std::fabs(out[0].score - 0.90f) < 1e-6f);
+        CHECK(out[1].class_id == 2U && std::fabs(out[1].score - 0.80f) < 1e-6f);
+        CHECK(out[2].class_id == 5U && std::fabs(out[2].score - 0.80f) < 1e-6f);
+    }
+
+    // class_agnostic == true 时，与最高分 person 重叠的 bus 也会被抑制
+    CHECK(NonMaxSuppression(candidates, 0.45f, 10, true, out).ok());
+    CHECK(out.size() == 2U);
+    if (out.size() == 2U) {
+        CHECK(out[0].class_id == 0U);
+        CHECK(out[1].class_id == 2U);
+    }
+
+    // max_detections 截断
+    CHECK(NonMaxSuppression(candidates, 0.45f, 2, false, out).ok());
+    CHECK(out.size() == 2U);
+}
+
+/** 测试 DecodeYoloV8 的单输出布局、Rockchip 6/9 分支 DFL 解码以及异常输入防御。 */
+void TestDecodeYoloV8SingleAndRockchipDfl() {
+    using namespace edgeflow;
+
+    DetectionConfig cfg;
+    cfg.input_width = 640;
+    cfg.input_height = 640;
+    cfg.conf_threshold = 0.25f;
+    cfg.nms_iou_threshold = 0.45f;
+    cfg.max_detections = 100;
+
+    std::vector<Detection> detections;
+
+    // 1. 非法配置与空/未知输出数量拦截
+    DetectionConfig bad_cfg = cfg;
+    bad_cfg.input_width = 0;
+    CHECK(DecodeYoloV8({}, bad_cfg, detections).code() == ErrorCode::InvalidArgument);
+    bad_cfg = cfg;
+    bad_cfg.conf_threshold = 0.0f;
+    CHECK(DecodeYoloV8({}, bad_cfg, detections).code() == ErrorCode::InvalidArgument);
+    bad_cfg.conf_threshold = 1.1f;
+    CHECK(DecodeYoloV8({}, bad_cfg, detections).code() == ErrorCode::InvalidArgument);
+    CHECK(DecodeYoloV8({}, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+    std::vector<Tensor> two_outputs;
+    CHECK(AppendAllocatedTensor({ "a", { 1, 10 }, DataType::Float32, TensorFormat::Undefined }, two_outputs));
+    CHECK(AppendAllocatedTensor({ "b", { 1, 10 }, DataType::Float32, TensorFormat::Undefined }, two_outputs));
+    CHECK(DecodeYoloV8(two_outputs, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+    // 2. 单输出布局异常拦截：非 Float32 / 非 3D / batch != 1 / channels <= 4
+    {
+        std::vector<Tensor> bad_single;
+        CHECK(AppendAllocatedTensor({ "u8", { 1, 84, 4 }, DataType::UInt8, TensorFormat::Undefined }, bad_single));
+        CHECK(DecodeYoloV8(bad_single, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+        bad_single.clear();
+        CHECK(AppendAllocatedTensor({ "rank2", { 1, 84 }, DataType::Float32, TensorFormat::Undefined }, bad_single));
+        CHECK(DecodeYoloV8(bad_single, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+        bad_single.clear();
+        CHECK(AppendAllocatedTensor({ "batch2", { 2, 84, 4 }, DataType::Float32, TensorFormat::Undefined }, bad_single));
+        CHECK(DecodeYoloV8(bad_single, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+        bad_single.clear();
+        CHECK(AppendAllocatedTensor({ "ch4", { 1, 4, 4 }, DataType::Float32, TensorFormat::Undefined }, bad_single));
+        CHECK(DecodeYoloV8(bad_single, cfg, detections).code() == ErrorCode::InvalidArgument);
+    }
+
+    // 3. 原生单输出 [1, 84, 4] 正常解码 + 边界裁剪 + NMS
+    {
+        std::vector<Tensor> single_out;
+        const std::size_t anchors = 4;
+        CHECK(AppendAllocatedTensor({ "output0", { 1, 84, anchors }, DataType::Float32, TensorFormat::Undefined }, single_out));
+        auto* data = single_out[0].MutableData<float>();
+        CHECK(data != nullptr);
+        if (data == nullptr) {
+            return;
+        }
+        auto set_anchor = [&](std::size_t idx, float cx, float cy, float w, float h, std::size_t cls_id, float score) {
+            data[0 * anchors + idx] = cx;
+            data[1 * anchors + idx] = cy;
+            data[2 * anchors + idx] = w;
+            data[3 * anchors + idx] = h;
+            data[(4 + cls_id) * anchors + idx] = score;
+        };
+        // anchor 0: person 0.90 -> [150, 200, 250, 400]
+        set_anchor(0, 200.0f, 300.0f, 100.0f, 200.0f, 0, 0.90f);
+        // anchor 1: person 0.70, 与 anchor 0 高度重叠 -> 应被 NMS 抑制
+        set_anchor(1, 205.0f, 300.0f, 100.0f, 200.0f, 0, 0.70f);
+        // anchor 2: bus 0.85, 超出右下角 -> 裁剪到 [570, 570, 640, 640]
+        set_anchor(2, 620.0f, 620.0f, 100.0f, 100.0f, 5, 0.85f);
+        // anchor 3: 低分 0.10 -> 低于阈值被过滤
+        set_anchor(3, 100.0f, 100.0f, 50.0f, 50.0f, 2, 0.10f);
+
+        const Status st = DecodeYoloV8(single_out, cfg, detections);
+        CHECK(st.ok());
+        CHECK(detections.size() == 2U);
+        if (detections.size() == 2U) {
+            CHECK(detections[0].class_id == 0U);
+            CHECK(std::fabs(detections[0].score - 0.90f) < 1e-6f);
+            CHECK(std::fabs(detections[0].x1 - 150.0f) < 1e-3f);
+            CHECK(std::fabs(detections[0].y1 - 200.0f) < 1e-3f);
+            CHECK(std::fabs(detections[0].x2 - 250.0f) < 1e-3f);
+            CHECK(std::fabs(detections[0].y2 - 400.0f) < 1e-3f);
+
+            CHECK(detections[1].class_id == 5U);
+            CHECK(std::fabs(detections[1].score - 0.85f) < 1e-6f);
+            CHECK(std::fabs(detections[1].x1 - 570.0f) < 1e-3f);
+            CHECK(std::fabs(detections[1].y1 - 570.0f) < 1e-3f);
+            CHECK(std::fabs(detections[1].x2 - 640.0f) < 1e-3f);
+            CHECK(std::fabs(detections[1].y2 - 640.0f) < 1e-3f);
+        }
+    }
+
+    // 4. Rockchip 9 分支与 6 分支 DFL 解码 + score_sum 剪枝 + 异常形状防御
+    {
+        auto build_rockchip_outputs = [&](bool include_sum, std::vector<Tensor>& outs) -> bool {
+            outs.clear();
+            const std::uint32_t grids[3] = { 8, 4, 2 }; // 对应 640x640 下 stride = 80, 160, 320
+            for (std::size_t s = 0; s < 3; ++s) {
+                const std::uint32_t g = grids[s];
+                if (!AppendAllocatedTensor({ "box", { 1, 64, g, g }, DataType::Float32, TensorFormat::NCHW }, outs)) {
+                    return false;
+                }
+                if (!AppendAllocatedTensor({ "cls", { 1, 80, g, g }, DataType::Float32, TensorFormat::NCHW }, outs)) {
+                    return false;
+                }
+                if (include_sum) {
+                    if (!AppendAllocatedTensor({ "sum", { 1, 1, g, g }, DataType::Float32, TensorFormat::NCHW }, outs)) {
+                        return false;
+                    }
+                }
+            }
+            // 在尺度 0 (8x8, stride=80) 写入两个网格点：
+            // 点 A: (x=3, y=2), bus (id=5), score=0.88, score_sum=0.90, DFL 四边 bin=[1, 2, 1, 2]
+            //       期望像素坐标: [(3.5-1)*80, (2.5-2)*80, (3.5+1)*80, (2.5+2)*80] = [200, 40, 360, 360]
+            const std::size_t hw0 = 8U * 8U;
+            auto* box0 = outs[0].MutableData<float>();
+            auto* cls0 = outs[1].MutableData<float>();
+            float* sum0 = include_sum ? outs[2].MutableData<float>() : nullptr;
+            if (box0 == nullptr || cls0 == nullptr || (include_sum && sum0 == nullptr)) {
+                return false;
+            }
+            const std::size_t idx_a = 2U * 8U + 3U;
+            cls0[5U * hw0 + idx_a] = 0.88f;
+            if (sum0 != nullptr) {
+                sum0[idx_a] = 0.90f;
+            }
+            const std::size_t target_bins[4] = { 1, 2, 1, 2 };
+            for (std::size_t side = 0; side < 4; ++side) {
+                box0[(side * 16U + target_bins[side]) * hw0 + idx_a] = 20.0f;
+            }
+            // 点 B: (x=1, y=1), person (id=0), cls=0.95 但故意设置 score_sum=0.05 (< 0.25)
+            //       9 分支下会被 score_sum 快速跳过；6 分支下无 score_sum 则会被正常检出
+            const std::size_t idx_b = 1U * 8U + 1U;
+            cls0[0U * hw0 + idx_b] = 0.95f;
+            if (sum0 != nullptr) {
+                sum0[idx_b] = 0.05f;
+            }
+            for (std::size_t side = 0; side < 4; ++side) {
+                box0[(side * 16U + 1U) * hw0 + idx_b] = 20.0f;
+            }
+            return true;
+        };
+
+        // 4.1 9 分支验证：只检出点 A（点 B 被 score_sum 剪枝）
+        std::vector<Tensor> outs9;
+        CHECK(build_rockchip_outputs(true, outs9));
+        CHECK(DecodeYoloV8(outs9, cfg, detections).ok());
+        CHECK(detections.size() == 1U);
+        if (detections.size() == 1U) {
+            CHECK(detections[0].class_id == 5U);
+            CHECK(std::fabs(detections[0].score - 0.88f) < 1e-6f);
+            CHECK(std::fabs(detections[0].x1 - 200.0f) < 1e-2f);
+            CHECK(std::fabs(detections[0].y1 - 40.0f) < 1e-2f);
+            CHECK(std::fabs(detections[0].x2 - 360.0f) < 1e-2f);
+            CHECK(std::fabs(detections[0].y2 - 360.0f) < 1e-2f);
+        }
+
+        // 4.2 6 分支验证：无 score_sum，点 A 与点 B 均被检出，按分数降序
+        std::vector<Tensor> outs6;
+        CHECK(build_rockchip_outputs(false, outs6));
+        CHECK(DecodeYoloV8(outs6, cfg, detections).ok());
+        CHECK(detections.size() == 2U);
+        if (detections.size() == 2U) {
+            CHECK(detections[0].class_id == 0U && std::fabs(detections[0].score - 0.95f) < 1e-6f);
+            CHECK(detections[1].class_id == 5U && std::fabs(detections[1].score - 0.88f) < 1e-6f);
+        }
+
+        // 4.3 9 分支异常防御：篡改 sum_t 维度为 [1, 1, 2, 2] 应拦截而非越界
+        Tensor bad_sum;
+        CHECK(Tensor::Allocate({ "bad_sum", { 1, 1, 2, 2 }, DataType::Float32, TensorFormat::NCHW }, bad_sum).ok());
+        outs9[2] = std::move(bad_sum);
+        CHECK(DecodeYoloV8(outs9, cfg, detections).code() == ErrorCode::InvalidArgument);
+
+        // 4.4 6 分支异常防御：非 Float32 类型张量应返回 InvalidArgument 而非空指针崩溃
+        Tensor bad_u8_box;
+        CHECK(Tensor::Allocate({ "u8_box", { 1, 64, 8, 8 }, DataType::UInt8, TensorFormat::NCHW }, bad_u8_box).ok());
+        outs6[0] = std::move(bad_u8_box);
+        CHECK(DecodeYoloV8(outs6, cfg, detections).code() == ErrorCode::InvalidArgument);
+    }
+}
+
 } // namespace
 
 /**
@@ -1278,6 +1535,8 @@ int main() {
     TestSha256AndFileVerification();
     TestProcessProbeAndFdLeakDetection();
     TestRunBenchmarkAndJsonReport();
+    TestDetectionIoUAndNms();
+    TestDecodeYoloV8SingleAndRockchipDfl();
 
     if (g_failures == 0) {
         std::cout << "[PASS] all edgeflow_unit_tests passed\n";

@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 # 1. 项目配置
-project(edgeflow VERSION 0.1.0 LANGUAGES CXX)
+project(edgeflow VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -40,6 +40,7 @@ add_library(edgeflow_core STATIC
     src/core/sha256.cpp
     src/core/process_probe.cpp
     src/telemetry/benchmark.cpp
+    src/postprocess/detection.cpp
 )
 
 target_include_directories(edgeflow_core
