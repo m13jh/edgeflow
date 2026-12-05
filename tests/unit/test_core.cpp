@@ -1,11 +1,13 @@
 #include "edgeflow/backend/mock_backend.h"
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/image_io.h"
+#include "edgeflow/core/json_utils.h"
 #include "edgeflow/core/latency_stats.h"
 #include "edgeflow/core/process_probe.h"
 #include "edgeflow/core/sha256.h"
 #include "edgeflow/core/status.h"
 #include "edgeflow/core/system_probe.h"
+#include "edgeflow/metrics/benchmark.h"
 #include "edgeflow/postprocess/classification.h"
 #include <algorithm>
 #include <cmath>
@@ -1167,6 +1169,96 @@ void TestProcessProbeAndFdLeakDetection() {
     }
 }
 
+/** 测试通用压测引擎 RunBenchmark 的参数拦截、多输出稳态统计、FD 零泄漏及 JSON 序列化。 */
+void TestRunBenchmarkAndJsonReport() {
+    using namespace edgeflow;
+
+    MockBackendSpec spec;
+    spec.input_descs = { { "images", { 1, 32, 32, 3 }, DataType::UInt8, TensorFormat::NHWC } };
+    spec.output_descs = {
+        { "det_head_0", { 1, 84, 8, 8 }, DataType::Float32, TensorFormat::NCHW },
+        { "det_head_1", { 1, 84, 4, 4 }, DataType::Float32, TensorFormat::NCHW },
+        { "det_head_2", { 1, 84, 2, 2 }, DataType::Float32, TensorFormat::NCHW }
+    };
+    MockBackend backend(spec);
+
+    std::vector<Tensor> inputs;
+    if (!AppendAllocatedTensor(spec.input_descs.front(), inputs)) {
+        return;
+    }
+
+    BenchmarkOptions opts;
+    opts.warmup_runs = 5;
+    opts.timed_runs = 50;
+    opts.model_path = "virtual/model_\"quoted\".rknn";
+    opts.input_source = "synthetic";
+    opts.sdk_version = "mock-1.0";
+    opts.driver_version = "mock-drv";
+    opts.core_mask = "0_1";
+
+    BenchmarkReport report;
+    // 1. 未加载后端拦截
+    CHECK(!RunBenchmark(backend, inputs, opts, report).ok());
+
+    ModelConfig cfg;
+    cfg.model_path = opts.model_path;
+    const auto load_st = backend.Load(cfg);
+    CHECK(load_st.ok());
+    if (!load_st.ok()) {
+        return;
+    }
+    opts.model_sha256 = backend.model_sha256();
+    opts.model_load_ms = 1.25;
+
+    // 2. 非法压测参数拦截（timed_runs == 0 或空输入）
+    BenchmarkOptions zero_runs = opts;
+    zero_runs.timed_runs = 0;
+    CHECK(RunBenchmark(backend, inputs, zero_runs, report).code() == ErrorCode::InvalidArgument);
+    const std::vector<Tensor> empty_inputs;
+    CHECK(RunBenchmark(backend, empty_inputs, opts, report).code() == ErrorCode::InvalidArgument);
+    CHECK(backend.run_count() == 0U);
+
+    // 3. 正常执行 warmup(5) + timed(50) = 55 次推理并验证报告指标
+    const auto bench_st = RunBenchmark(backend, inputs, opts, report);
+    CHECK(bench_st.ok());
+    if (!bench_st.ok()) {
+        return;
+    }
+    CHECK(backend.run_count() == 55U);
+    CHECK(report.backend_name == "mock");
+    CHECK(report.input_descs.size() == 1U);
+    CHECK(report.output_descs.size() == 3U);
+    CHECK(report.latency.count == 50U);
+    CHECK(report.total_wall_ms >= 0.0);
+    CHECK(report.wall_throughput_fps >= 0.0);
+    CHECK(report.latency.p50_ms >= report.latency.min_ms);
+    CHECK(report.latency.p95_ms >= report.latency.p50_ms);
+    CHECK(report.latency.p99_ms >= report.latency.p95_ms);
+    CHECK(report.latency.max_ms >= report.latency.p99_ms);
+    CHECK(report.process_before.vm_rss_kib > 0U);
+    CHECK(report.process_after.vm_rss_kib > 0U);
+    CHECK(report.process_delta.open_fds_delta == 0);
+
+    // 4. 校验 JSON 序列化输出结构与特殊字符转义
+    const std::string json = report.to_json();
+    CHECK(json.find("\"warmup_runs\": 5") != std::string::npos);
+    CHECK(json.find("\"timed_runs\": 50") != std::string::npos);
+    CHECK(json.find("virtual/model_\\\"quoted\\\".rknn") != std::string::npos);
+    CHECK(json.find("\"core_mask\": \"0_1\"") != std::string::npos);
+    CHECK(json.find("\"det_head_2\"") != std::string::npos);
+    CHECK(json.find("\"p99_ms\":") != std::string::npos);
+    CHECK(json.find("\"throughput_fps\":") != std::string::npos);
+    CHECK(json.find("\"open_fds_delta\": 0") != std::string::npos);
+    CHECK(json.find("\"telemetry\":") != std::string::npos);
+    CHECK(json.find("\"active\":") != std::string::npos);
+
+    // 5. 预热阶段后端报错应立即中止并透传错误码
+    ModelConfig fail_cfg = cfg;
+    fail_cfg.backend_options["fail_run"] = "true";
+    CHECK(backend.Load(fail_cfg).ok());
+    CHECK(RunBenchmark(backend, inputs, opts, report).code() == ErrorCode::RuntimeError);
+}
+
 } // namespace
 
 /**
@@ -1185,6 +1277,7 @@ int main() {
     TestMockBackendMultiOutputPolymorphism();
     TestSha256AndFileVerification();
     TestProcessProbeAndFdLeakDetection();
+    TestRunBenchmarkAndJsonReport();
 
     if (g_failures == 0) {
         std::cout << "[PASS] all edgeflow_unit_tests passed\n";

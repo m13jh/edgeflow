@@ -39,6 +39,7 @@ add_library(edgeflow_core STATIC
     src/backend/mock/mock_backend.cpp
     src/core/sha256.cpp
     src/core/process_probe.cpp
+    src/telemetry/benchmark.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -149,6 +150,25 @@ add_test(
 add_test(
     NAME edgeflow_cli_tests
     COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/integration/test_cli.sh" "$<TARGET_FILE:edgeflow>"
+)
+
+add_executable(edgeflow_fault_injection_tests
+    tests/fault_injection/test_fault_injection.cpp
+)
+
+target_link_libraries(edgeflow_fault_injection_tests
+    PRIVATE edgeflow_core
+)
+
+if (EDGEFLOW_WITH_RKNN)
+    target_link_libraries(edgeflow_fault_injection_tests
+        PRIVATE edgeflow_rknn
+    )
+endif()
+
+add_test(
+    NAME edgeflow_fault_injection_tests
+    COMMAND edgeflow_fault_injection_tests
 )
 
 if (EDGEFLOW_WITH_RKNN)

@@ -22,6 +22,13 @@ struct ThermalZone {
     std::optional<double> temperature_c; // 温度, 读不到温度时为 nullopt
 };
 
+// 轻量级硬件温频快照, 供压测前, 中, 后快速采样, 不检查设备权限和模型文件
+struct HardwareSnapshot {
+    std::optional<double> npu_frequency_mhz; // /sys/class/devfreq/27700000.npu/cur_freq
+    std::optional<double> npu_temperature_c; // type == "npu-thermal" 的温度
+    std::optional<double> soc_temperature_c; // type == "soc-thermal" 的温度
+};
+
 // 完整设备探测报告
 struct SystemReport {
     std::vector<DeviceAccess> devices;       // 总设备情况
@@ -39,6 +46,7 @@ public:
     static constexpr const char* kDefaultModelPath = "/usr/share/model/RK3576/mobilenet_v1.rknn";
 
     static Status Collect(SystemReport& out, const std::string& model_path = kDefaultModelPath);
+    static HardwareSnapshot CollectHardwareSnapshot();
 };
 
 } // namespace edgeflow

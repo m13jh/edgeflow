@@ -1,7 +1,10 @@
 #include "edgeflow/backend/inference_backend.h"
 #include "edgeflow/core/latency_stats.h"
+#include "edgeflow/metrics/benchmark.h"
 #include "edgeflow/postprocess/classification.h"
 #include <charconv>
+#include <cstdint>
+#include <fstream>
 #include <optional>
 #include <stdexcept>
 #include <system_error>
@@ -40,6 +43,17 @@ struct InferOptions {
     std::string expected_sha256;
 };
 
+// bench rknn 命令行参数结构体
+struct BenchRknnCliOptions {
+    std::string model_path;
+    std::string expected_sha256;
+    std::string input_path;
+    std::string core_mask = "auto";
+    std::size_t warmup = 20;
+    std::size_t runs = 10000;
+    std::string output_path;
+};
+
 /**
  * 将字符串严格解析为无符号整数, 包含非数字字符、负号或溢出时返回 false
  */
@@ -67,11 +81,15 @@ void PrintUsage(std::ostream& os) {
        << "  edgeflow doctor [--model <path>]\n"
        << "  edgeflow infer [--model <path>] [--sha256 <hex>] --input <jpeg>\n"
        << "                 [--warmup <N>] [--runs <N>] [--topk <K>]\n"
+       << "  edgeflow bench rknn [--model <path>] [--sha256 <hex>] [--input <jpeg>]\n"
+       << "                      [--core-mask <auto|0|1|0_1>]\n"
+       << "                      [--warmup <N>] [--runs <N>] [--output <json_path>]\n"
        << "  edgeflow --help\n\n"
        << "Commands:\n"
        << "  version  Show version, commit, build type, architecture, backend flags\n"
        << "  doctor   Print a JSON device report to stdout\n"
        << "  infer    Run image inference and report latency\n\n"
+       << "  bench    Run hardware benchmark and output a JSON report\n\n"
        << "Infer options:\n"
        << "  --model <path>  RKNN model (default: built-in model path)\n"
        << "  --sha256 <hex>  Expected 64-char hex SHA-256 of the model\n"
@@ -79,6 +97,14 @@ void PrintUsage(std::ostream& os) {
        << "  --warmup <N>    Warmup iterations, N >= 0 (default: 0)\n"
        << "  --runs <N>      Timed iterations, N >= 1 (default: 1)\n"
        << "  --topk <K>      Number of predictions for single output, K >= 1 (default: 5)\n\n"
+       << "Bench rknn options:\n"
+       << "  --model <path>             RKNN model (default: built-in model path)\n"
+       << "  --sha256 <hex>             Expected 64-char hex SHA-256 of the model\n"
+       << "  --input <jpeg>             Optional input JPEG (omit to use synthetic tensors)\n"
+       << "  --core-mask <auto|0|1|0_1> NPU core mask (default: auto)\n"
+       << "  --warmup <N>               Warmup iterations, N >= 0 (default: 20)\n"
+       << "  --runs <N>                 Timed iterations, N >= 1 (default: 10000)\n"
+       << "  --output <json_path>       Write JSON report to file instead of stdout\n\n"
        << "Exit codes:\n"
        << "  0  Success (doctor: required checks passed)\n"
        << "  1  Probe or inference failure\n"
@@ -158,19 +184,23 @@ void PrintTensor(const char* kind, const edgeflow::RknnTensorInfo& tensor) {
 /**
  * 校验解码后的 RGB 图像尺寸与模型单输入张量的批次、通道数及宽高是否匹配
  */
-bool CheckImageShape(const edgeflow::TensorDesc& input, const edgeflow::RgbImage& image) {
+bool CheckImageShape(
+    const edgeflow::TensorDesc& input,
+    const edgeflow::RgbImage& image,
+    const char* cmd_prefix = "edgeflow infer"
+) {
     const auto& dims = input.dims;
     const bool nhwc = (input.fmt == edgeflow::TensorFormat::NHWC);
     if ((!nhwc && input.fmt != edgeflow::TensorFormat::NCHW) || dims.size() != 4 ||
         dims[0] != 1 || dims[nhwc ? 3 : 1] != 3) {
-        std::cerr << "edgeflow infer: expected a single RGB image tensor "
-                     "with batch=1 and 3 channels (NHWC or NCHW)\n";
+        std::cerr << cmd_prefix << ": expected a single RGB image tensor "
+                                   "with batch=1 and 3 channels (NHWC or NCHW)\n";
         return false;
     }
     const auto height = dims[nhwc ? 1 : 2];
     const auto width = dims[nhwc ? 2 : 3];
     if (image.width != width || image.height != height) {
-        std::cerr << "edgeflow infer: JPEG is " << image.width << 'x' << image.height
+        std::cerr << cmd_prefix << ": JPEG is " << image.width << 'x' << image.height
                   << ", model expects " << width << 'x' << height
                   << " (width x height); automatic resizing is disabled\n";
         return false;
@@ -395,6 +425,144 @@ int InferImage(const InferOptions& options) {
     return kExitOk;
 }
 
+/**
+ * 为未指定 --input 的场景按模型输入描述生成确定性合成张量
+ */
+edgeflow::Status BuildSyntheticInputs(
+    const std::vector<edgeflow::TensorDesc>& input_descs,
+    std::vector<edgeflow::Tensor>& inputs
+) {
+    inputs.clear();
+    inputs.reserve(input_descs.size());
+    for (const auto& desc : input_descs) {
+        inputs.emplace_back();
+        edgeflow::Tensor& tensor = inputs.back();
+        const edgeflow::Status status = edgeflow::Tensor::Allocate(desc, tensor);
+        if (!status.ok()) {
+            return status;
+        }
+        const std::size_t count = desc.NumElements();
+        if (desc.dtype == edgeflow::DataType::UInt8) {
+            // uint8 类型
+            auto* data = tensor.MutableData<std::uint8_t>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                data[idx] = static_cast<std::uint8_t>((idx * 31 + 17) & 0xff);
+            }
+        } else if (desc.dtype == edgeflow::DataType::Float32) {
+            // float32 类型
+            auto* data = tensor.MutableData<float>();
+            for (std::size_t idx = 0; idx < count; ++idx) {
+                data[idx] = 0.5f;
+            }
+        }
+    }
+    return edgeflow::Status::Ok();
+}
+
+/**
+ * 执行 RKNN 后端压测并按 Unix 规范输出纯净 JSON 或写入文件
+ */
+int BenchRknn(const BenchRknnCliOptions& cli_options) {
+    // 1. 加载 RKNN 模型并计时
+    edgeflow::RknnBackend backend;
+    edgeflow::ModelConfig config;
+    config.model_path = cli_options.model_path;
+    config.expected_sha256 = cli_options.expected_sha256;
+    // 传入 rknn 特有参数
+    config.backend_options["core_mask"] = cli_options.core_mask;
+    const auto load_start = std::chrono::steady_clock::now();
+    edgeflow::Status status = backend.Load(config);
+    const double model_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+    if (!status.ok()) {
+        std::cerr << "edgeflow bench rknn: loading " << cli_options.model_path
+                  << ": " << status.message() << '\n';
+        return kExitHealthFailed;
+    }
+    // 2. 查询 RKNN SDK 与驱动版本
+    edgeflow::RknnSdkVersion version;
+    status = backend.QuerySdkVersion(version);
+    if (!status.ok()) {
+        std::cerr << "edgeflow bench rknn: querying SDK version: " << status.message() << '\n';
+        return kExitHealthFailed;
+    }
+    // 3. 准备输入张量, 指定 --input 时解码 JPEG，否则按 InputDescs 合成确定性测试张量
+    std::vector<edgeflow::Tensor> inputs;
+    std::string input_source;
+    if (!cli_options.input_path.empty()) {
+        edgeflow::RgbImage image;
+        status = edgeflow::LoadJpegRgb24(cli_options.input_path, image);
+        if (!status.ok()) {
+            std::cerr << "edgeflow bench rknn: reading " << cli_options.input_path
+                      << ": " << status.message() << '\n';
+            return kExitHealthFailed;
+        }
+        const auto& input_descs = backend.InputDescs();
+        if (input_descs.size() != 1) {
+            std::cerr << "edgeflow bench rknn: expected 1 input tensor for --input JPEG, got " << input_descs.size() << '\n';
+            return kExitHealthFailed;
+        }
+        if (!CheckImageShape(input_descs.front(), image, "edgeflow bench rknn")) {
+            return kExitHealthFailed;
+        }
+        edgeflow::TensorDesc input_desc{
+            input_descs.front().name,
+            { 1, static_cast<std::uint32_t>(image.height), static_cast<std::uint32_t>(image.width), 3 },
+            edgeflow::DataType::UInt8,
+            edgeflow::TensorFormat::NHWC
+        };
+        inputs.emplace_back();
+        status = edgeflow::Tensor::FromBytes(input_desc, image.data.data(), image.data.size(), inputs.back());
+        if (!status.ok()) {
+            std::cerr << "edgeflow bench rknn: creating input tensor: " << status.message() << '\n';
+            return kExitHealthFailed;
+        }
+        input_source = cli_options.input_path;
+    } else {
+        status = BuildSyntheticInputs(backend.InputDescs(), inputs);
+        if (!status.ok()) {
+            std::cerr << "edgeflow bench rknn: allocating synthetic inputs: " << status.message() << '\n';
+            return kExitHealthFailed;
+        }
+        input_source = "synthetic";
+    }
+    // 4. 组装压测配置并运行通用压测引擎
+    edgeflow::BenchmarkOptions bench_options;
+    bench_options.warmup_runs = cli_options.warmup;
+    bench_options.timed_runs = cli_options.runs;
+    bench_options.model_path = cli_options.model_path;
+    bench_options.model_sha256 = backend.model_sha256();
+    bench_options.model_load_ms = model_load_ms;
+    bench_options.input_source = input_source;
+    bench_options.sdk_version = version.api_version;
+    bench_options.driver_version = version.drv_version;
+    bench_options.core_mask = cli_options.core_mask;
+    edgeflow::BenchmarkReport report;
+    status = edgeflow::RunBenchmark(backend, inputs, bench_options, report);
+    if (!status.ok()) {
+        std::cerr << "edgeflow bench rknn: benchmark failed: " << status.message() << '\n';
+        return kExitHealthFailed;
+    }
+    // 5. 输出纯净 JSON, stdout 或写入 --output 目标文件
+    const std::string json = report.to_json();
+    if (cli_options.output_path.empty()) {
+        std::cout << json;
+    } else {
+        std::ofstream out_file(cli_options.output_path, std::ios::binary | std::ios::trunc);
+        out_file << json;
+        out_file.flush();
+        if (!out_file) {
+            std::cerr << "edgeflow bench rknn: failed to write report to " << cli_options.output_path << '\n';
+            return kExitHealthFailed;
+        }
+        std::cerr << "edgeflow bench rknn: saved report to " << cli_options.output_path
+                  << std::fixed << std::setprecision(3)
+                  << " (P50=" << report.latency.p50_ms << " ms"
+                  << ", P99=" << report.latency.p99_ms << " ms"
+                  << ", FPS=" << report.wall_throughput_fps << ")\n";
+    }
+    return kExitOk;
+}
+
 #endif
 
 /**
@@ -477,6 +645,107 @@ int RunInfer(int argc, char* argv[]) {
 #endif
 }
 
+bool IsValidCoreMask(std::string_view value) noexcept {
+    return value == "auto" || value == "0" || value == "1" || value == "0_1";
+}
+
+/**
+ * 解析二级子命令 bench <target> 及其参数
+ */
+int RunBench(int argc, char* argv[]) {
+    if (argc == 2) {
+        std::cerr << "edgeflow bench: missing benchmark target (expected: rknn)\n";
+        PrintUsage(std::cerr);
+        return kExitUsage;
+    }
+    const std::string_view target(argv[2]);
+    if (target == "--help" || target == "-h") {
+        PrintUsage(std::cout);
+        return kExitOk;
+    }
+    if (target != "rknn") {
+        std::cerr << "edgeflow bench: unknown benchmark target: " << target
+                  << " (expected: rknn)\n";
+        return kExitUsage;
+    }
+    if (argc == 4 && (std::string_view(argv[3]) == "--help" || std::string_view(argv[3]) == "-h")) {
+        PrintUsage(std::cout);
+        return kExitOk;
+    }
+    BenchRknnCliOptions options;
+    std::optional<std::string> core_mask;
+    std::optional<std::size_t> warmup;
+    std::optional<std::size_t> runs;
+    for (int i = 3; i < argc; ++i) {
+        const std::string_view flag(argv[i]);
+        if (flag == "--model" || flag == "--input" || flag == "--output") {
+            auto& value = (flag == "--model" ? options.model_path : (flag == "--input" ? options.input_path : options.output_path));
+            if (!value.empty()) {
+                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
+                return kExitUsage;
+            }
+            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::cerr << "edgeflow bench rknn: " << flag << " requires a path\n";
+                return kExitUsage;
+            }
+            value = argv[++i];
+        } else if (flag == "--sha256") {
+            if (!options.expected_sha256.empty()) {
+                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
+                return kExitUsage;
+            }
+            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+                std::cerr << "edgeflow bench rknn: --sha256 requires a 64-character hex string\n";
+                return kExitUsage;
+            }
+            options.expected_sha256 = argv[++i];
+        } else if (flag == "--core-mask") {
+            if (core_mask.has_value()) {
+                std::cerr << "edgeflow bench rknn: duplicate option: --core-mask\n";
+                return kExitUsage;
+            }
+            if (i + 1 == argc || !IsValidCoreMask(argv[i + 1])) {
+                std::cerr << "edgeflow bench rknn: --core-mask must be one of: auto, 0, 1, 0_1\n";
+                return kExitUsage;
+            }
+            core_mask = argv[++i];
+        } else if (flag == "--warmup" || flag == "--runs") {
+            auto& value = (flag == "--warmup" ? warmup : runs);
+            if (value.has_value()) {
+                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
+                return kExitUsage;
+            }
+            if (i + 1 == argc) {
+                std::cerr << "edgeflow bench rknn: " << flag << " requires an integer\n";
+                return kExitUsage;
+            }
+            std::size_t parsed = 0;
+            if (!ParseSize(argv[++i], parsed) || (flag == "--runs" && parsed == 0)) {
+                std::cerr << "edgeflow bench rknn: " << flag
+                          << (flag == "--warmup" ? " requires an integer >= 0\n"
+                                                 : " requires an integer >= 1\n");
+                return kExitUsage;
+            }
+            value = parsed;
+        } else {
+            std::cerr << "edgeflow bench rknn: unknown argument: " << flag << '\n';
+            return kExitUsage;
+        }
+    }
+    options.core_mask = core_mask.value_or(options.core_mask);
+    options.warmup = warmup.value_or(options.warmup);
+    options.runs = runs.value_or(options.runs);
+#if EDGEFLOW_WITH_RKNN
+    if (options.model_path.empty()) {
+        options.model_path = edgeflow::SystemProbe::kDefaultModelPath;
+    }
+    return BenchRknn(options);
+#else
+    std::cerr << "edgeflow bench rknn: RKNN backend is disabled (EDGEFLOW_WITH_RKNN=OFF)\n";
+    return kExitHealthFailed;
+#endif
+}
+
 } // namespace
 
 /**
@@ -508,6 +777,9 @@ int main(int argc, char* argv[]) {
     }
     if (command == "infer") {
         return RunInfer(argc, argv);
+    }
+    if (command == "bench") {
+        return RunBench(argc, argv);
     }
     if (command == "doctor") {
         if (argc == 2) {

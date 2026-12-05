@@ -63,6 +63,17 @@ check_exit 2 infer --input a.jpg --runs 0
 check_exit 2 infer --input a.jpg --sha256
 check_exit 2 infer --input a.jpg --sha256 aa --sha256 bb
 
+# bench 子命令帮助与非法参数检查
+check_exit 0 bench --help
+check_exit 0 bench rknn --help
+check_exit 2 bench
+check_exit 2 bench unknown
+check_exit 2 bench rknn --runs 0
+check_exit 2 bench rknn --warmup -1
+check_exit 2 bench rknn --core-mask invalid
+check_exit 2 bench rknn --core-mask auto --core-mask 0
+check_exit 2 bench rknn --output
+
 # 模型文件不存在
 check_exit 1 doctor --model "$tmp_dir/not_exist.rknn"
 

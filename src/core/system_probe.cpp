@@ -1,4 +1,5 @@
 #include "edgeflow/core/system_probe.h"
+#include "edgeflow/core/json_utils.h"
 #include "edgeflow/core/status.h"
 #include <algorithm>
 #include <array>
@@ -138,7 +139,7 @@ std::vector<ThermalZone> ReadThermalZone() {
     if (ec) {
         return zones;
     }
-    const fs::directory_iterator end;
+    const fs::directory_iterator end; // 空状态, 表示没有文件了
     // 2. 循环遍历每一个文件
     for (; !ec && it != end; it.increment(ec)) {
         const fs::path path = it->path();
@@ -164,47 +165,15 @@ std::vector<ThermalZone> ReadThermalZone() {
 }
 
 /**
- * 按 JSON 规范转义特殊字符并用双引号包裹字符串
+ * 读取 RK3576 NPU 当前频率, 单位 MHz
  */
-std::string JsonQuote(const std::string& value) {
-    // 给字符串首尾加上引号
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string out = "\"";
-    for (unsigned char ch : value) {
-        switch (ch) {
-        case '"':
-            out += "\\\"";
-            break; // 双引号 -> \" ;
-        case '\\':
-            out += "\\\\";
-            break; // 反斜杠 -> \\ ;
-        case '\b':
-            out += "\\b";
-            break; // 退格符 ;
-        case '\f':
-            out += "\\f";
-            break; // 换页符 ;
-        case '\n':
-            out += "\\n";
-            break; // 换行符 ;
-        case '\r':
-            out += "\\r";
-            break; // 回车符 ;
-        case '\t':
-            out += "\\t";
-            break; // 制表符 ;
-        default:
-            if (ch < 0x20) {
-                out += "\\u00";
-                out += hex[ch >> 4];
-                out += hex[ch & 0x0f];
-            } else {
-                out += static_cast<char>(ch);
-            }
-        }
+std::optional<double> ReadNpuFrequencyMhz() {
+    constexpr const char* kNpuFreqPath = "/sys/class/devfreq/27700000.npu/cur_freq";
+    const auto freq_hz = ReadInteger(kNpuFreqPath);
+    if (freq_hz && *freq_hz >= 0) {
+        return static_cast<double>(*freq_hz) / 1'000'000.0;
     }
-    out += '"';
-    return out;
+    return std::nullopt;
 }
 
 /**
@@ -260,15 +229,30 @@ Status SystemProbe::Collect(SystemReport& out, const std::string& model_path) {
     }
 
     report.thermal_zones = ReadThermalZone();
-    constexpr const char* npu_freq_path = "/sys/class/devfreq/27700000.npu/cur_freq";
-    const auto freq_hz = ReadInteger(npu_freq_path);
-    if (freq_hz && *freq_hz >= 0) {
-        report.npu_frequency_mhz = static_cast<double>(*freq_hz) / 1'000'000.0;
-    }
+    report.npu_frequency_mhz = ReadNpuFrequencyMhz();
     // 测试普通文件
     report.model = ProbeRegularFile(model_path);
     out = std::move(report);
     return Status::Ok();
+}
+
+/**
+ * 最佳努力采集轻量级硬件温频快照, 不检查设备权限和模型文件
+ */
+HardwareSnapshot SystemProbe::CollectHardwareSnapshot() {
+    HardwareSnapshot snapshot;
+    snapshot.npu_frequency_mhz = ReadNpuFrequencyMhz();
+    for (const auto& zone : ReadThermalZone()) {
+        if (zone.type == "npu-thermal" && !snapshot.npu_temperature_c) {
+            snapshot.npu_temperature_c = zone.temperature_c;
+        } else if (zone.type == "soc-thermal" && !snapshot.soc_temperature_c) {
+            snapshot.soc_temperature_c = zone.temperature_c;
+        }
+        if (snapshot.npu_temperature_c && snapshot.soc_temperature_c) {
+            break;
+        }
+    }
+    return snapshot;
 }
 
 /**

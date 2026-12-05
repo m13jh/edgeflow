@@ -1,0 +1,49 @@
+{
+  "options": {
+    "warmup_runs": 20,
+    "timed_runs": 10000,
+    "model_path": "/usr/share/model/RK3576/mobilenet_v1.rknn",
+    "model_sha256": "bc66943ea85ec0dd8a04da22c4276bfc8a4c6fe24f5ea8be7a1e5c3c22c8259d",
+    "model_load_ms": 96.365881,
+    "input_source": "/usr/share/model/dog_224x224.jpg",
+    "sdk_version": "2.0.0b0 (35a6907d79@2024-03-24T10:31:14)",
+    "driver_version": "0.9.7",
+    "core_mask": "auto"
+  },
+  "backend": {
+    "name": "rknn",
+    "inputs": [
+      {"name": "input", "dtype": "UInt8", "shape": [1, 224, 224, 3]}
+    ],
+    "outputs": [
+      {"name": "MobilenetV1/Predictions/Reshape_1", "dtype": "Float32", "shape": [1, 1001]}
+    ]
+  },
+  "throughput": {
+    "total_wall_ms": 30227.660397,
+    "wall_throughput_fps": 330.82282481222
+  },
+  "latency": {
+    "min_ms": 2.338368,
+    "mean_ms": 3.0206990207,
+    "p50_ms": 2.847634,
+    "p95_ms": 3.872,
+    "p99_ms": 4.007922,
+    "max_ms": 10.242211,
+    "throughput_fps": 331.049201905679
+  },
+  "process": {
+    "before": {"vm_rss_kib": 15424, "vm_hwm_kib": 18628, "open_fds": 13},
+    "after": {"vm_rss_kib": 15424, "vm_hwm_kib": 18628, "open_fds": 13},
+    "delta": {
+      "vm_rss_delta_kib": 0,
+      "peak_vm_hwm_kib": 18628,
+      "open_fds_delta": 0
+    }
+  },
+  "telemetry": {
+    "before": {"npu_frequency_mhz": 950, "npu_temperature_c": 38.846, "soc_temperature_c": 38.846},
+    "active": {"npu_frequency_mhz": 950, "npu_temperature_c": 45.307, "soc_temperature_c": 44.384},
+    "after": {"npu_frequency_mhz": 950, "npu_temperature_c": 46.23, "soc_temperature_c": 45.307}
+  }
+}
