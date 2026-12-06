@@ -1,7 +1,6 @@
 #include "edgeflow/backend/mock_backend.h"
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/image_io.h"
-#include "edgeflow/core/json_utils.h"
 #include "edgeflow/core/latency_stats.h"
 #include "edgeflow/core/process_probe.h"
 #include "edgeflow/core/sha256.h"
@@ -584,16 +583,23 @@ void TestTensorDescAndAllocation() {
     CHECK(src.Validate().code() == ErrorCode::InvalidArgument);
     CHECK(src.SizeBytes() == 0);
     CHECK(src.Data<float>() == nullptr);
+    CHECK(src.RawMutableData() == nullptr);
     const auto allocated = Tensor::Allocate(desc, src);
     CHECK(allocated.ok());
     if (!allocated.ok())
         return;
     CHECK(src.Validate().ok());
     CHECK(src.SizeBytes() == 24);
+    CHECK(src.RawMutableData() != nullptr);
+    CHECK(src.RawMutableData() == static_cast<const void*>(src.Data<float>()));
     auto* writable = src.MutableData<float>();
     CHECK(writable != nullptr);
     if (!writable)
         return;
+    // 验证 Allocate 默认全量清零
+    for (std::size_t i = 0; i < 6; ++i) {
+        CHECK(writable[i] == 0.0f);
+    }
     const float values[] = { 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f };
     std::copy(std::begin(values), std::end(values), writable);
     const auto* readable = src.Data<float>();
@@ -602,6 +608,25 @@ void TestTensorDescAndAllocation() {
         CHECK(std::equal(std::begin(values), std::end(values), readable));
     CHECK(src.Data<std::uint8_t>() == nullptr);
     CHECK(src.MutableData<std::uint8_t>() == nullptr);
+
+    // 验证 AllocateUninitialized 分配、覆写与 Bool 强制安全清零
+    Tensor uninit_float;
+    CHECK(Tensor::AllocateUninitialized(desc, uninit_float).ok());
+    CHECK(uninit_float.Validate().ok());
+    CHECK(uninit_float.SizeBytes() == 24);
+    CHECK(uninit_float.RawMutableData() != nullptr);
+    if (auto* dst = uninit_float.MutableData<float>()) {
+        std::copy(std::begin(values), std::end(values), dst);
+        CHECK(std::equal(std::begin(values), std::end(values), uninit_float.Data<float>()));
+    }
+    Tensor uninit_bool;
+    const TensorDesc uninit_bool_desc{ "uninit_flags", { 4 }, DataType::Bool, TensorFormat::Undefined };
+    CHECK(Tensor::AllocateUninitialized(uninit_bool_desc, uninit_bool).ok());
+    if (const auto* b = uninit_bool.Data<bool>()) {
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(b[i] == false);
+        }
+    }
 
     Tensor copied;
     CHECK(Tensor::FromBytes(desc, nullptr, sizeof(values), copied).code() == ErrorCode::InvalidArgument);
@@ -1045,7 +1070,7 @@ void TestSha256AndFileVerification() {
     CHECK(ComputeFileSha256Hex(large_file.path(), file_hex).ok());
     CHECK(file_hex == expected_large_hex);
 
-    // 5. MockBackend 真实文件与纯内存模拟 SHA-256 校验（含大写兼容）
+    // 5. MockBackend 按需 SHA-256（默认跳过 / compute_model_sha256 显式计算 / expected_sha256 强制校验）
     std::string upper_large_hex = expected_large_hex;
     std::transform(upper_large_hex.begin(), upper_large_hex.end(), upper_large_hex.begin(), [](unsigned char c) {
         return static_cast<char>((c >= 'a' && c <= 'f') ? (c - 'a' + 'A') : c);
@@ -1053,6 +1078,19 @@ void TestSha256AndFileVerification() {
     MockBackendSpec file_spec;
     file_spec.check_model_file_exists = true;
     MockBackend file_backend(file_spec);
+
+    // 5.1 真实文件：默认不传 expected_sha256 且 compute_model_sha256=false 时跳过哈希，但仍校验文件存在性
+    ModelConfig file_fast_cfg;
+    file_fast_cfg.model_path = large_file.path();
+    CHECK(file_backend.Load(file_fast_cfg).ok());
+    CHECK(file_backend.model_sha256().empty());
+
+    // 5.2 真实文件：显式开启 compute_model_sha256=true 计算指纹
+    file_fast_cfg.compute_model_sha256 = true;
+    CHECK(file_backend.Load(file_fast_cfg).ok());
+    CHECK(file_backend.model_sha256() == expected_large_hex);
+
+    // 5.3 真实文件：传 expected_sha256（含大写兼容）即使 compute_model_sha256=false 也强制校验
     ModelConfig file_cfg;
     file_cfg.model_path = large_file.path();
     file_cfg.expected_sha256 = upper_large_hex;
@@ -1064,9 +1102,18 @@ void TestSha256AndFileVerification() {
     CHECK(file_backend.IsLoaded());
     CHECK(file_backend.model_sha256() == expected_large_hex);
 
+    // 5.4 纯内存虚拟模型：默认跳过 / 显式计算 / 期望值校验
     MockBackendSpec sim_spec;
     sim_spec.simulated_model_sha256 = "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD";
     MockBackend sim_backend(sim_spec);
+    ModelConfig sim_fast_cfg;
+    sim_fast_cfg.model_path = "virtual/model.rknn";
+    CHECK(sim_backend.Load(sim_fast_cfg).ok());
+    CHECK(sim_backend.model_sha256().empty());
+    sim_fast_cfg.compute_model_sha256 = true;
+    CHECK(sim_backend.Load(sim_fast_cfg).ok());
+    CHECK(sim_backend.model_sha256() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+
     ModelConfig sim_cfg;
     sim_cfg.model_path = "virtual/model.rknn";
     sim_cfg.expected_sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
@@ -1131,13 +1178,34 @@ void TestProcessProbeAndFdLeakDetection() {
         );
     }
 
-    // 2. 有符号差值计算（验证压测后 RSS 下降或 FD 减少时不会无符号下溢）
-    const ProcessSample before_mock{ 2048U, 6000U, 10U };
-    const ProcessSample after_mock{ 1948U, 5800U, 8U };
-    const ProcessDelta mock_delta = ProcessProbe::ComputeDelta(before_mock, after_mock);
+    // 2. 有符号差值计算（验证压测后 RSS 下降或 FD 减少时不会无符号下溢，以及 CPU 使用率计算）
+    const ProcessSample before_mock{ 2048U, 6000U, 10U, 100.0, 20.0 };
+    const ProcessSample after_mock{ 1948U, 5800U, 8U, 160.0, 40.0 };
+    const ProcessDelta mock_delta = ProcessProbe::ComputeDelta(before_mock, after_mock, 200.0);
     CHECK(mock_delta.vm_rss_delta_kib == -100);
     CHECK(mock_delta.peak_vm_hwm_kib == 6000U);
     CHECK(mock_delta.open_fds_delta == -2);
+    CHECK(std::fabs(mock_delta.cpu_user_ms - 60.0) < 1e-6);
+    CHECK(std::fabs(mock_delta.cpu_sys_ms - 20.0) < 1e-6);
+    CHECK(std::fabs(mock_delta.cpu_total_ms - 80.0) < 1e-6);
+    CHECK(std::fabs(mock_delta.cpu_usage_pct - 40.0) < 1e-6);
+    // total_wall_ms <= 0 或时间倒退均安全归零
+    const ProcessDelta zero_wall_delta = ProcessProbe::ComputeDelta(after_mock, before_mock, 0.0);
+    CHECK(zero_wall_delta.cpu_user_ms == 0.0);
+    CHECK(zero_wall_delta.cpu_sys_ms == 0.0);
+    CHECK(zero_wall_delta.cpu_total_ms == 0.0);
+    CHECK(zero_wall_delta.cpu_usage_pct == 0.0);
+
+    // 2.5 解析 /sys/kernel/debug/rknpu/load 文本（单核 / 双核 / 三核 / 无空格 / 异常输入）
+    const auto dual_core_load = SystemProbe::ParseRknpuLoad("NPU load:  Core0: 45%, Core1: 43%,\n");
+    CHECK(dual_core_load.has_value() && std::fabs(*dual_core_load - 44.0) < 1e-6);
+    const auto compact_load = SystemProbe::ParseRknpuLoad("NPU load: Core0:30%, Core1:60%, Core2:90%,");
+    CHECK(compact_load.has_value() && std::fabs(*compact_load - 60.0) < 1e-6);
+    const auto single_load = SystemProbe::ParseRknpuLoad("NPU load:  0%");
+    CHECK(single_load.has_value() && std::fabs(*single_load - 0.0) < 1e-6);
+    CHECK(!SystemProbe::ParseRknpuLoad("").has_value());
+    CHECK(!SystemProbe::ParseRknpuLoad("NPU load: Core0: 150%, Core1: -5%,").has_value());
+    CHECK(!SystemProbe::ParseRknpuLoad("NPU load: NaN%").has_value());
 
     // 3. 真实 /proc/self 采样与 ::pipe 双句柄增减精确检测（验证已扣除采样器自身 dirfd）
     ProcessSample before{}, during{}, after{};
@@ -1149,6 +1217,8 @@ void TestProcessProbeAndFdLeakDetection() {
     CHECK(before.vm_rss_kib > 0U);
     CHECK(before.vm_hwm_kib >= before.vm_rss_kib);
     CHECK(before.open_fds >= 3U);
+    CHECK(before.cpu_user_ms >= 0.0 && std::isfinite(before.cpu_user_ms));
+    CHECK(before.cpu_sys_ms >= 0.0 && std::isfinite(before.cpu_sys_ms));
 
     ScopedPipe test_pipe;
     CHECK(test_pipe.Open());
@@ -1249,7 +1319,12 @@ void TestRunBenchmarkAndJsonReport() {
     CHECK(json.find("\"det_head_2\"") != std::string::npos);
     CHECK(json.find("\"p99_ms\":") != std::string::npos);
     CHECK(json.find("\"throughput_fps\":") != std::string::npos);
-    CHECK(json.find("\"open_fds_delta\": 0") != std::string::npos);
+    CHECK(json.find("\"open_fds_delta\": 0,") != std::string::npos);
+    CHECK(json.find("\"cpu_user_ms\":") != std::string::npos);
+    CHECK(json.find("\"cpu_sys_ms\":") != std::string::npos);
+    CHECK(json.find("\"cpu_total_ms\":") != std::string::npos);
+    CHECK(json.find("\"cpu_usage_pct\":") != std::string::npos);
+    CHECK(json.find("\"npu_load_pct\":") != std::string::npos);
     CHECK(json.find("\"telemetry\":") != std::string::npos);
     CHECK(json.find("\"active\":") != std::string::npos);
 
@@ -1296,10 +1371,8 @@ void TestDetectionIoUAndNms() {
     CHECK(NonMaxSuppression({}, qnan, 10, false, out).code() == ErrorCode::InvalidArgument);
     CHECK(NonMaxSuppression({}, inf, 10, false, out).code() == ErrorCode::InvalidArgument);
     CHECK(NonMaxSuppression({}, 0.45f, 0, false, out).code() == ErrorCode::InvalidArgument);
-    CHECK(NonMaxSuppression({ { 0, 0.9f, 20.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() ==
-          ErrorCode::InvalidArgument);
-    CHECK(NonMaxSuppression({ { 0, qnan, 0.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() ==
-          ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({ { 0, 0.9f, 20.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() == ErrorCode::InvalidArgument);
+    CHECK(NonMaxSuppression({ { 0, qnan, 0.0f, 0.0f, 10.0f, 10.0f } }, 0.45f, 10, false, out).code() == ErrorCode::InvalidArgument);
 
     // 空候选集正常返回 Ok
     CHECK(NonMaxSuppression({}, 0.45f, 10, false, out).ok());
@@ -1307,9 +1380,9 @@ void TestDetectionIoUAndNms() {
 
     // 4. 类别感知 NMS vs 跨类别 NMS + 同分确定性排序 + max_detections 截断
     const std::vector<Detection> candidates = {
-        { 5, 0.80f, 0.0f, 0.0f, 100.0f, 100.0f },   // bus, 与 class 0 高度重叠
-        { 0, 0.90f, 2.0f, 2.0f, 102.0f, 102.0f },   // person 最高分
-        { 0, 0.70f, 5.0f, 5.0f, 105.0f, 105.0f },   // person 冗余框，应被抑制
+        { 5, 0.80f, 0.0f, 0.0f, 100.0f, 100.0f },    // bus, 与 class 0 高度重叠
+        { 0, 0.90f, 2.0f, 2.0f, 102.0f, 102.0f },    // person 最高分
+        { 0, 0.70f, 5.0f, 5.0f, 105.0f, 105.0f },    // person 冗余框，应被抑制
         { 2, 0.80f, 300.0f, 300.0f, 400.0f, 400.0f } // car, 与 bus 同分 0.80，按 class_id 升序排在 bus 前
     };
     CHECK(NonMaxSuppression(candidates, 0.45f, 10, false, out).ok());

@@ -104,11 +104,21 @@ default_model="/usr/share/model/RK3576/mobilenet_v1.rknn"
 dog_jpg="/usr/share/model/dog_224x224.jpg"
 if [ "$rknn_enabled" -eq 1 ] && [ -r "$default_model" ] && [ -r "$dog_jpg" ] && [ -r /dev/dri/renderD129 ] && [ -w /dev/dri/renderD129 ]; then
     cls_out=$("$EDGEFLOW" infer --model "$default_model" --input "$dog_jpg")
-    if echo "$cls_out" | grep -q "^---- Top5 ----$"; then
-        echo "[PASS] edgeflow infer auto-detected classify mode for mobilenet_v1"
+    if echo "$cls_out" | grep -q "^---- Top5 ----$" && echo "$cls_out" | grep -q "^Model SHA-256: (skipped)$"; then
+        echo "[PASS] edgeflow infer auto-detected classify mode for mobilenet_v1 (SHA-256 skipped by default)"
     else
-        echo "[FAIL] edgeflow infer missing '---- Top5 ----' for mobilenet_v1" >&2
+        echo "[FAIL] edgeflow infer missing '---- Top5 ----' or '(skipped)' SHA-256 for mobilenet_v1" >&2
         failures=$((failures + 1))
+    fi
+    if command -v python3 >/dev/null 2>&1; then
+        bench_json=$("$EDGEFLOW" bench rknn --model "$default_model" --input "$dog_jpg" --warmup 1 --runs 2)
+        if printf '%s' "$bench_json" | python3 -c "import json, sys; d = json.load(sys.stdin); assert 'cpu_usage_pct' in d['process']['delta'] and 'npu_load_pct' in d['telemetry']['active']"; then
+            echo "[PASS] edgeflow bench rknn emitted valid JSON with CPU and NPU load fields"
+        else
+            echo "[FAIL] edgeflow bench rknn JSON validation failed" >&2
+            echo "$bench_json" >&2
+            failures=$((failures + 1))
+        fi
     fi
 fi
 

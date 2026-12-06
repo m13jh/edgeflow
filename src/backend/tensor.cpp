@@ -109,9 +109,9 @@ std::size_t TensorDesc::ByteSize() const noexcept {
 }
 
 /**
- * 只分配内存, 不需要外部数据
+ * 将原来的 Allocate 逻辑抽到 AllocateImpl，通过 zero_init 区分是否清零
  */
-Status Tensor::Allocate(TensorDesc desc, Tensor& out) {
+Status Tensor::AllocateImpl(TensorDesc desc, Tensor& out, bool zero_init) {
     const std::size_t bytes = desc.ByteSize();
     if (bytes == 0) {
         return Status::InvalidArgument("Invalid tensor shape, dtype or byte size");
@@ -121,33 +121,43 @@ Status Tensor::Allocate(TensorDesc desc, Tensor& out) {
     try {
         switch (desc.dtype) {
         case DataType::UInt8:
-            tmp.data_ = AllocateStorage<std::uint8_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::uint8_t>(count)
+                                  : AllocateUninitializedStorage<std::uint8_t>(count);
             break;
         case DataType::Int8:
-            tmp.data_ = AllocateStorage<std::int8_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::int8_t>(count)
+                                  : AllocateUninitializedStorage<std::int8_t>(count);
             break;
         case DataType::UInt16:
-            tmp.data_ = AllocateStorage<std::uint16_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::uint16_t>(count)
+                                  : AllocateUninitializedStorage<std::uint16_t>(count);
             break;
         case DataType::Int16:
-            tmp.data_ = AllocateStorage<std::int16_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::int16_t>(count)
+                                  : AllocateUninitializedStorage<std::int16_t>(count);
             break;
         case DataType::UInt32:
-            tmp.data_ = AllocateStorage<std::uint32_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::uint32_t>(count)
+                                  : AllocateUninitializedStorage<std::uint32_t>(count);
             break;
         case DataType::Int32:
-            tmp.data_ = AllocateStorage<std::int32_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::int32_t>(count)
+                                  : AllocateUninitializedStorage<std::int32_t>(count);
             break;
         case DataType::Int64:
-            tmp.data_ = AllocateStorage<std::int64_t>(count);
+            tmp.data_ = zero_init ? AllocateStorage<std::int64_t>(count)
+                                  : AllocateUninitializedStorage<std::int64_t>(count);
             break;
         case DataType::Float16:
-            tmp.data_ = AllocateStorage<Float16Bits>(count);
+            tmp.data_ = zero_init ? AllocateStorage<Float16Bits>(count)
+                                  : AllocateUninitializedStorage<Float16Bits>(count);
             break;
         case DataType::Float32:
-            tmp.data_ = AllocateStorage<float>(count);
+            tmp.data_ = zero_init ? AllocateStorage<float>(count)
+                                  : AllocateUninitializedStorage<float>(count);
             break;
         case DataType::Bool:
+            // [改动] Bool 始终清零，避免 C++ 读取未初始化 bool 触发 UB
             tmp.data_ = AllocateStorage<bool>(count);
             break;
         default:
@@ -160,6 +170,21 @@ Status Tensor::Allocate(TensorDesc desc, Tensor& out) {
     tmp.byte_size_ = bytes;
     out = std::move(tmp);
     return Status::Ok();
+}
+
+/**
+ * 只分配内存, 不需要外部数据
+ */
+Status Tensor::Allocate(TensorDesc desc, Tensor& out) {
+    // 保持对外行为不变, 默认清零
+    return AllocateImpl(std::move(desc), out, /*zero_init=*/true);
+}
+
+/**
+ * 不清零分配入口
+ */
+Status Tensor::AllocateUninitialized(TensorDesc desc, Tensor& out) {
+    return AllocateImpl(std::move(desc), out, /*zero_init=*/false);
 }
 
 /**
@@ -176,7 +201,8 @@ Status Tensor::FromBytes(
         return Status::InvalidArgument("Invalid tensor source or byte size");
     }
     Tensor tmp;
-    Status status = Allocate(desc, tmp);
+    // 改为 zero_init = false, 避免先清零再 memcpy 的双写
+    Status status = AllocateImpl(std::move(desc), tmp, /*zero_init=*/false);
     if (!status.ok()) {
         return status;
     }

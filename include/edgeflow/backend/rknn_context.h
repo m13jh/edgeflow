@@ -43,7 +43,7 @@ public:
     RknnContext& operator=(const RknnContext&) = delete;
     RknnContext(RknnContext&& other) noexcept;
     RknnContext& operator=(RknnContext&& other) noexcept;
-    Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "");
+    Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "", bool compute_sha256 = false);
     Status QuerySdkVersion(RknnSdkVersion& out) const;
     Status RunRgbUint8(const std::uint8_t* input_data, std::size_t input_size, std::vector<std::vector<float>>& outputs);
     void Reset() noexcept;

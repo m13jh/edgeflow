@@ -125,6 +125,31 @@ if (EDGEFLOW_WITH_RKNN)
     target_link_libraries(edgeflow
         PRIVATE edgeflow_rknn
     )
+
+    # 纯净原生 RKNN C API 对照基准程序 (零 EdgeFlow 依赖, 用于公平性能对比)
+    add_executable(native_rknn_bench
+        benchmarks/native_rknn_bench.cpp
+    )
+
+    target_include_directories(native_rknn_bench
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn/include"
+    )
+
+    target_link_libraries(native_rknn_bench
+        PRIVATE
+            ${RKNN_RUNTIME_LIB}
+            JPEG::JPEG
+    )
+
+    if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(native_rknn_bench
+            PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+        )
+    endif()
 endif()
 
 # 10. 自动化测试

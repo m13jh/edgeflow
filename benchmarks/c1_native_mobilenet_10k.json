@@ -1,0 +1,61 @@
+{
+  "options": {
+    "warmup_runs": 20,
+    "timed_runs": 10000,
+    "model_path": "/usr/share/model/RK3576/mobilenet_v1.rknn",
+    "model_load_ms": 33.904917,
+    "input_source": "/usr/share/model/dog_224x224.jpg",
+    "sdk_version": "2.0.0b0 (35a6907d79@2024-03-24T10:31:14)",
+    "driver_version": "0.9.7",
+    "core_mask": "auto",
+    "output_mode": "view",
+    "want_float": true
+  },
+  "load_breakdown": {
+    "file_read_ms": 9.911584,
+    "rknn_init_ms": 22.769625,
+    "query_attr_ms": 0.044209,
+    "set_core_mask_ms": 0.0105,
+    "total_load_ms": 33.904917
+  },
+  "backend": {
+    "name": "native_rknn",
+    "inputs": [
+      {"name": "input", "dtype": "UInt8", "shape": [1, 224, 224, 3]}
+    ],
+    "outputs": [
+      {"name": "MobilenetV1/Predictions/Reshape_1", "dtype": "Float32", "shape": [1, 1001]}
+    ]
+  },
+  "throughput": {
+    "total_wall_ms": 53235.416025,
+    "wall_throughput_fps": 187.844873707832
+  },
+  "latency": {
+    "min_ms": 4.56925,
+    "mean_ms": 5.32238375010001,
+    "p50_ms": 5.215875,
+    "p95_ms": 6.124125,
+    "p99_ms": 6.223,
+    "max_ms": 10.878584,
+    "throughput_fps": 187.885738224195
+  },
+  "process": {
+    "before": {"vm_rss_kib": 14460, "vm_hwm_kib": 14812, "open_fds": 10, "cpu_user_ms": 33.204, "cpu_sys_ms": 22.136},
+    "after": {"vm_rss_kib": 14460, "vm_hwm_kib": 14812, "open_fds": 10, "cpu_user_ms": 6212.778, "cpu_sys_ms": 1661.465},
+    "delta": {
+      "vm_rss_delta_kib": 0,
+      "peak_vm_hwm_kib": 14812,
+      "open_fds_delta": 0,
+      "cpu_user_ms": 6179.574,
+      "cpu_sys_ms": 1639.329,
+      "cpu_total_ms": 7818.903,
+      "cpu_usage_pct": 14.6874084656879
+    }
+  },
+  "telemetry": {
+    "before": {"npu_frequency_mhz": 300, "npu_temperature_c": 38.846, "soc_temperature_c": 38.846, "npu_load_pct": 0},
+    "active": {"npu_frequency_mhz": 300, "npu_temperature_c": 42.538, "soc_temperature_c": 42.538, "npu_load_pct": 41},
+    "after": {"npu_frequency_mhz": 300, "npu_temperature_c": 42.538, "soc_temperature_c": 42.538, "npu_load_pct": 40.5}
+  }
+}

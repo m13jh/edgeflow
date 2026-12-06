@@ -2,6 +2,7 @@
 #include "edgeflow/core/status.h"
 #include <cerrno>
 #include <charconv>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -11,6 +12,7 @@
 #include <optional>
 #include <sstream>
 #include <string_view>
+#include <sys/resource.h>
 #include <system_error>
 
 namespace edgeflow {
@@ -165,10 +167,35 @@ constexpr std::int64_t SaturatedSignedDiff(std::uint64_t before, std::uint64_t a
     return -static_cast<std::int64_t>(diff);
 }
 
+double TimevalToMs(const timeval& tv) noexcept {
+    return static_cast<double>(tv.tv_sec) * 1000.0 + static_cast<double>(tv.tv_usec) / 1000.0;
+}
+
+Status ReadSelfCpuTimeMs(double& out_user_ms, double& out_sys_ms) {
+    rusage usage{};
+    if (::getrusage(RUSAGE_SELF, &usage) != 0) {
+        const int err = errno;
+        return Status::IoError(std::string("getrusage(RUSAGE_SELF) failed: ") + std::strerror(err));
+    }
+    out_user_ms = TimevalToMs(usage.ru_utime);
+    out_sys_ms = TimevalToMs(usage.ru_stime);
+    return Status::Ok();
+}
+
 } // namespace
 
 Status ProcessProbe::CollectSelf(ProcessSample& out) {
-    return CollectFromPaths("/proc/self/status", "/proc/self/fd", out);
+    ProcessSample sample;
+    Status status = CollectFromPaths("/proc/self/status", "/proc/self/fd", sample);
+    if (!status.ok()) {
+        return status;
+    }
+    status = ReadSelfCpuTimeMs(sample.cpu_user_ms, sample.cpu_sys_ms);
+    if (!status.ok()) {
+        return status;
+    }
+    out = sample;
+    return Status::Ok();
 }
 
 Status ProcessProbe::CollectFromPaths(const std::string& status_path, const std::string& fd_dir_path, ProcessSample& out) {
@@ -195,7 +222,7 @@ Status ProcessProbe::CollectFromPaths(const std::string& status_path, const std:
     }
 }
 
-ProcessDelta ProcessProbe::ComputeDelta(const ProcessSample& before, const ProcessSample& after) noexcept {
+ProcessDelta ProcessProbe::ComputeDelta(const ProcessSample& before, const ProcessSample& after, double total_wall_ms) noexcept {
     ProcessDelta delta;
     delta.vm_rss_delta_kib = SaturatedSignedDiff(before.vm_rss_kib, after.vm_rss_kib);
     delta.peak_vm_hwm_kib = std::max(before.vm_hwm_kib, after.vm_hwm_kib);
@@ -203,6 +230,12 @@ ProcessDelta ProcessProbe::ComputeDelta(const ProcessSample& before, const Proce
         static_cast<std::uint64_t>(before.open_fds),
         static_cast<std::uint64_t>(after.open_fds)
     );
+    delta.cpu_user_ms = std::max(0.0, after.cpu_user_ms - before.cpu_user_ms);
+    delta.cpu_sys_ms = std::max(0.0, after.cpu_sys_ms - before.cpu_sys_ms);
+    delta.cpu_total_ms = delta.cpu_user_ms + delta.cpu_sys_ms;
+    delta.cpu_usage_pct = (std::isfinite(total_wall_ms) && total_wall_ms > 0.0)
+                              ? (delta.cpu_total_ms / total_wall_ms) * 100.0
+                              : 0.0;
     return delta;
 }
 

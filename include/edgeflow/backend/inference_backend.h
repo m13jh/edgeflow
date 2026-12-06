@@ -15,6 +15,7 @@ namespace edgeflow {
 struct ModelConfig {
     std::string model_path;                                       // 模型路径
     std::string expected_sha256;                                  // 模型文件预期的 SHA-256
+    bool compute_model_sha256 = false;                            // 未传 expected_sha256 时是否仍计算模型指纹
     std::unordered_map<std::string, std::string> backend_options; // 后端私有配置参数
 };
 

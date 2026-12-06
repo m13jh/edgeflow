@@ -129,7 +129,7 @@ Status RknnBackend::Load(const ModelConfig& config) {
         }
         // 3. 创建临时 Context
         RknnContext candidate;
-        status = candidate.LoadFromFile(config.model_path, config.expected_sha256);
+        status = candidate.LoadFromFile(config.model_path, config.expected_sha256, config.compute_model_sha256);
         if (!status.ok()) {
             return status;
         }

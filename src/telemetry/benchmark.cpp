@@ -35,13 +35,17 @@ void WriteHardwareSnapshot(std::ostringstream& out, const HardwareSnapshot& snap
     WriteOptionalNumber(out, snap.npu_temperature_c);
     out << ", \"soc_temperature_c\": ";
     WriteOptionalNumber(out, snap.soc_temperature_c);
+    out << ", \"npu_load_pct\": ";
+    WriteOptionalNumber(out, snap.npu_load_pct);
     out << "}";
 }
 
 void WriteProcessSample(std::ostringstream& out, const ProcessSample& sample) {
     out << "{\"vm_rss_kib\": " << sample.vm_rss_kib
         << ", \"vm_hwm_kib\": " << sample.vm_hwm_kib
-        << ", \"open_fds\": " << sample.open_fds << "}";
+        << ", \"open_fds\": " << sample.open_fds
+        << ", \"cpu_user_ms\": " << sample.cpu_user_ms
+        << ", \"cpu_sys_ms\": " << sample.cpu_sys_ms << "}";
 }
 
 void WriteTensorDescs(std::ostringstream& out, const std::vector<TensorDesc>& descs) {
@@ -90,7 +94,7 @@ Status RunBenchmark(
         report.telemetry_before = SystemProbe::CollectHardwareSnapshot();
         // 4. 预热阶段, 让驱动缓存和 outputs 容量进入稳态
         for (std::size_t i = 0; i < options.warmup_runs; ++i) {
-            outputs.clear();
+            // outputs.clear();
             const Status status = backend.Run(inputs, outputs);
             if (!status.ok()) {
                 return status;
@@ -105,7 +109,7 @@ Status RunBenchmark(
         const std::size_t mid_index = options.timed_runs / 2;
         const auto wall_start = SteadyClock::now();
         for (std::size_t i = 0; i < options.timed_runs; ++i) {
-            outputs.clear();
+            // outputs.clear();
             const auto iter_start = SteadyClock::now();
             const Status status = backend.Run(inputs, outputs);
             const auto iter_end = SteadyClock::now();
@@ -119,12 +123,12 @@ Status RunBenchmark(
             }
         }
         const auto wall_end = SteadyClock::now();
-        // 7. 压测刚结束立刻采集终态温频与进程快照
-        report.telemetry_after = SystemProbe::CollectHardwareSnapshot();
+        // 7. 压测刚结束立刻先采进程快照 (避免 sysfs I/O 污染 CPU 耗时), 再采终态温频
         const Status after_status = ProcessProbe::CollectSelf(report.process_after);
         if (!after_status.ok()) {
             return after_status;
         }
+        report.telemetry_after = SystemProbe::CollectHardwareSnapshot();
         // 8. 汇总墙钟吞吐, 延迟分位统计与进程资源变化
         report.total_wall_ms = DurationMs(wall_start, wall_end);
         report.wall_throughput_fps = report.total_wall_ms > 0.0
@@ -134,7 +138,7 @@ Status RunBenchmark(
         if (!stats_status.ok()) {
             return stats_status;
         }
-        report.process_delta = ProcessProbe::ComputeDelta(report.process_before, report.process_after);
+        report.process_delta = ProcessProbe::ComputeDelta(report.process_before, report.process_after, report.total_wall_ms);
         out = std::move(report);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
@@ -187,7 +191,11 @@ std::string BenchmarkReport::to_json() const {
     out << ",\n    \"delta\": {\n"
         << "      \"vm_rss_delta_kib\": " << process_delta.vm_rss_delta_kib << ",\n"
         << "      \"peak_vm_hwm_kib\": " << process_delta.peak_vm_hwm_kib << ",\n"
-        << "      \"open_fds_delta\": " << process_delta.open_fds_delta << "\n"
+        << "      \"open_fds_delta\": " << process_delta.open_fds_delta << ",\n"
+        << "      \"cpu_user_ms\": " << process_delta.cpu_user_ms << ",\n"
+        << "      \"cpu_sys_ms\": " << process_delta.cpu_sys_ms << ",\n"
+        << "      \"cpu_total_ms\": " << process_delta.cpu_total_ms << ",\n"
+        << "      \"cpu_usage_pct\": " << process_delta.cpu_usage_pct << "\n"
         << "    }\n"
         << "  },\n"
         << "  \"telemetry\": {\n"

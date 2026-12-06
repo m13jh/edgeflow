@@ -105,3 +105,4 @@ python3 ./scripts/draw_detections.py \
 
 - [01 - RK3576 硬件与 MobileNetV1 推理基线（v0.1.0）](docs/01-baseline.md)
 - [02 - RK3576 RKNN 压测基线与 P1 验收报告（v0.2.0）](docs/02-rknn-benchmark.md)
+- [03 - EdgeFlow 与原生 RKNN C API 公平性能对比报告](docs/03-native-vs-edgeflow.md)

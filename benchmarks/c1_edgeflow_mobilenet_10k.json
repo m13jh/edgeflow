@@ -1,0 +1,53 @@
+{
+  "options": {
+    "warmup_runs": 20,
+    "timed_runs": 10000,
+    "model_path": "/usr/share/model/RK3576/mobilenet_v1.rknn",
+    "model_sha256": "bc66943ea85ec0dd8a04da22c4276bfc8a4c6fe24f5ea8be7a1e5c3c22c8259d",
+    "model_load_ms": 102.344291,
+    "input_source": "/usr/share/model/dog_224x224.jpg",
+    "sdk_version": "2.0.0b0 (35a6907d79@2024-03-24T10:31:14)",
+    "driver_version": "0.9.7",
+    "core_mask": "auto"
+  },
+  "backend": {
+    "name": "rknn",
+    "inputs": [
+      {"name": "input", "dtype": "UInt8", "shape": [1, 224, 224, 3]}
+    ],
+    "outputs": [
+      {"name": "MobilenetV1/Predictions/Reshape_1", "dtype": "Float32", "shape": [1, 1001]}
+    ]
+  },
+  "throughput": {
+    "total_wall_ms": 53092.354817,
+    "wall_throughput_fps": 188.351035369748
+  },
+  "latency": {
+    "min_ms": 4.622042,
+    "mean_ms": 5.30658860809999,
+    "p50_ms": 5.190792,
+    "p95_ms": 6.056458,
+    "p99_ms": 6.184208,
+    "max_ms": 13.138708,
+    "throughput_fps": 188.444982992199
+  },
+  "process": {
+    "before": {"vm_rss_kib": 15436, "vm_hwm_kib": 18584, "open_fds": 9, "cpu_user_ms": 94.457, "cpu_sys_ms": 27.55},
+    "after": {"vm_rss_kib": 15436, "vm_hwm_kib": 18584, "open_fds": 9, "cpu_user_ms": 6132.04, "cpu_sys_ms": 1703.344},
+    "delta": {
+      "vm_rss_delta_kib": 0,
+      "peak_vm_hwm_kib": 18584,
+      "open_fds_delta": 0,
+      "cpu_user_ms": 6037.583,
+      "cpu_sys_ms": 1675.794,
+      "cpu_total_ms": 7713.377,
+      "cpu_usage_pct": 14.528225441472
+    }
+  },
+  "telemetry": {
+    "before": {"npu_frequency_mhz": 300, "npu_temperature_c": 38.846, "soc_temperature_c": 38.846, "npu_load_pct": 0},
+    "active": {"npu_frequency_mhz": 300, "npu_temperature_c": 42.538, "soc_temperature_c": 42.538, "npu_load_pct": 41},
+    "after": {"npu_frequency_mhz": 300, "npu_temperature_c": 42.538, "soc_temperature_c": 42.538, "npu_load_pct": 41}
+  }
+}

@@ -179,6 +179,17 @@ void TestBoardModelLifecycleAndMoveSemantics() {
         return;
     }
     CHECK(ctx.IsLoaded());
+    // 默认不传 expected_sha256 且 compute_sha256=false 时跳过软件 SHA-256 计算
+    CHECK(ctx.model_sha256().empty());
+
+    // 显式开启 compute_sha256=true 时计算并返回 64 位模型指纹
+    {
+        edgeflow::RknnContext hashed_ctx;
+        std::string file_sha256;
+        CHECK(edgeflow::ComputeFileSha256Hex(edgeflow::SystemProbe::kDefaultModelPath, file_sha256).ok());
+        CHECK(hashed_ctx.LoadFromFile(edgeflow::SystemProbe::kDefaultModelPath, "", true).ok());
+        CHECK(hashed_ctx.model_sha256() == file_sha256);
+    }
 
     // 3.1 校验 SDK/驱动版本与 MobileNetV1 输入输出张量元数据
     edgeflow::RknnSdkVersion ver;
@@ -348,6 +359,15 @@ void TestRknnBackendMobileNetInference() {
     std::string expected_model_sha256;
     CHECK(ComputeFileSha256Hex(config.model_path, expected_model_sha256).ok());
     CHECK(!expected_model_sha256.empty());
+
+    // 验证 RknnBackend 默认快速加载跳过 SHA-256, 显式开启 compute_model_sha256 则计算指纹
+    CHECK(iface.Load(config).ok());
+    CHECK(backend.model_sha256().empty());
+    config.compute_model_sha256 = true;
+    CHECK(iface.Load(config).ok());
+    CHECK(backend.model_sha256() == expected_model_sha256);
+    config.compute_model_sha256 = false;
+
     config.expected_sha256 = expected_model_sha256;
     config.backend_options["core_mask"] = "auto";
     const auto load = iface.Load(config);
@@ -455,10 +475,12 @@ void TestRknnBackendMobileNetInference() {
     // 连续 20 次实机推理句柄零泄漏验证
     ProcessSample proc_before{}, proc_after{};
     CHECK(ProcessProbe::CollectSelf(proc_before).ok());
+    const void* first_ptr = outputs[0].RawData();
     for (int iter = 0; iter < 20; ++iter) {
-        outputs.clear();
+        // outputs.clear();
         CHECK(iface.Run(inputs, outputs).ok());
     }
+    CHECK(outputs[0].RawData() == first_ptr);
     CHECK(ProcessProbe::CollectSelf(proc_after).ok());
     const ProcessDelta proc_delta = ProcessProbe::ComputeDelta(proc_before, proc_after);
     CHECK(proc_delta.open_fds_delta == 0);

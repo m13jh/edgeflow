@@ -52,7 +52,9 @@ enum class MemoryType {
  * C++17 没有 float16 类型, 因此使用 uint16_t 表示
  */
 struct Float16Bits {
-    std::uint16_t bits = 0;
+    // 去掉 "= 0", 否则 new Float16Bits[count] 仍会逐元素清零
+    // new Float16Bits[count]{} 依然会清零
+    std::uint16_t bits;
 };
 
 std::size_t DataTypeSize(DataType dtype) noexcept;
@@ -106,8 +108,10 @@ public:
     }
 
     Status Validate() const;
-    // 只分配内存, 不需要外部数据
+    // 只分配内存, 不需要外部数据 (默认清零)
     static Status Allocate(TensorDesc desc, Tensor& out);
+    // 只分配内存但不清零 (Bool 除外), 供紧接着全量覆盖写入的场景使用 (如 RKNN is_prealloc=1)
+    static Status AllocateUninitialized(TensorDesc desc, Tensor& out);
     // 分配内存, 并且复制外部数据
     static Status FromBytes(TensorDesc desc, const void* src, std::size_t byte_size, Tensor& out);
 
@@ -131,6 +135,11 @@ public:
         return data_.get();
     }
 
+    // 返回可写的原始指针, 供底层 C 接口 (如 rknn_output.buf) 直接写入数据
+    void* RawMutableData() noexcept {
+        return HasValidHostStorage() ? data_.get() : nullptr;
+    }
+
     template <typename T>
     const T* Data() const noexcept {
         if (!Matches<T>() || !HasValidHostStorage()) {
@@ -148,6 +157,9 @@ public:
     }
 
 private:
+    // 统一内部内存分配实现, 通过 zero_init 控制是否清零
+    static Status AllocateImpl(TensorDesc desc, Tensor& out, bool zero_init);
+
     /**
      * 返回对应类型枚举
      */
@@ -190,11 +202,21 @@ private:
     using Storage = std::unique_ptr<void, void (*)(void*)>;
 
     /**
-     * 分配不同类型的内存
+     * 分配不同类型的内存 (默认初始化, 清零)
+     * new T[count]{} -> 会默认清零
+     * new T[count] -> 不会清零
      */
     template <typename T>
     static Storage AllocateStorage(std::size_t count) {
         return Storage(new T[count]{}, [](void* ptr) noexcept {
+            delete[] static_cast<T*>(ptr);
+        });
+    }
+
+    // 分配不同类型的内存 (默认初始化, 不清零, 避免双写)
+    template <typename T>
+    static Storage AllocateUninitializedStorage(std::size_t count) {
+        return Storage(new T[count], [](void* ptr) noexcept {
             delete[] static_cast<T*>(ptr);
         });
     }

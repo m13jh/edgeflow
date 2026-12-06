@@ -2,6 +2,7 @@
 #include "edgeflow/core/sha256.h"
 #include <charconv>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <new>
 #include <stdexcept>
@@ -93,20 +94,42 @@ Status MockBackend::Load(const ModelConfig& config) {
             return spec_.forced_load_status;
         }
         // 计算真实文件或纯内存虚拟模型的 SHA-256 并执行完整性比对
+        const bool need_sha256 = !normalized_expected.empty() || config.compute_model_sha256;
         std::string actual_sha256;
         if (spec_.check_model_file_exists) {
-            // 函数内部做了文件校验, 这里不用再做
-            st = ComputeFileSha256Hex(config.model_path, actual_sha256);
-            if (!st.ok()) {
-                return st;
+            if (need_sha256) {
+                st = ComputeFileSha256Hex(config.model_path, actual_sha256);
+                if (!st.ok()) {
+                    return st;
+                }
+            } else {
+                // 不计算哈希时, 仍必须保留存在性与普通文件校验
+                std::error_code ec;
+                const std::filesystem::path p(config.model_path);
+                const bool exists = std::filesystem::exists(p, ec);
+                if (ec) {
+                    return Status::IoError("cannot stat file '" + config.model_path + "': " + ec.message());
+                }
+                if (!exists) {
+                    return Status::NotFound("file does not exist: " + config.model_path);
+                }
+                const bool regular = std::filesystem::is_regular_file(p, ec);
+                if (ec) {
+                    return Status::IoError("cannot inspect file '" + config.model_path + "': " + ec.message());
+                }
+                if (!regular) {
+                    return Status::InvalidArgument("path is not a regular file: " + config.model_path);
+                }
             }
-        } else if (!spec_.simulated_model_sha256.empty()) {
-            st = NormalizeSha256Hex(spec_.simulated_model_sha256, actual_sha256);
-            if (!st.ok()) {
-                return st;
+        } else if (need_sha256) {
+            if (!spec_.simulated_model_sha256.empty()) {
+                st = NormalizeSha256Hex(spec_.simulated_model_sha256, actual_sha256);
+                if (!st.ok()) {
+                    return st;
+                }
+            } else {
+                actual_sha256 = ComputeSha256Hex(config.model_path.data(), config.model_path.size());
             }
-        } else {
-            actual_sha256 = ComputeSha256Hex(config.model_path.data(), config.model_path.size());
         }
         if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
             return Status::RuntimeError(

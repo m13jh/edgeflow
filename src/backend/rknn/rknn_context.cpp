@@ -390,6 +390,76 @@ bool InputShapeMatches(const TensorDesc& desc, const RknnTensorInfo& attr) {
 }
 
 /**
+ * 校验单个输出属性并构造对应的 Float32 TensorDesc
+ */
+Status BuildOutputDesc(const RknnTensorInfo& attr, TensorDesc& out_desc) {
+    if (
+        attr.n_elems == 0 ||
+        attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
+    ) {
+        return Status::RuntimeError("RunTensors: invalid element count for output " + std::to_string(attr.index));
+    }
+    TensorDesc desc{
+        attr.name,
+        attr.dims,
+        DataType::Float32,
+        MapFormat(attr.format)
+    };
+    // 当前阶段不支持分块输出布局
+    if (desc.fmt == TensorFormat::NC1HWC2) {
+        return Status::Unsupported("NC1HWC2 output is not supported");
+    }
+    // 未知布局不能冒充普通紧凑张量
+    if (desc.fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
+        return Status::Unsupported("Unknown RKNN output format");
+    }
+    const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
+    if (desc.NumElements() != attr.n_elems || desc.ByteSize() != expected_bytes) {
+        return Status::RuntimeError("RunTensors: invalid output descriptor");
+    }
+    out_desc = std::move(desc);
+    return Status::Ok();
+}
+
+/**
+ * 判断调用方传入的 outputs 是否可以直接复用为 is_prealloc = 1 的目标缓冲
+ */
+bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<RknnTensorInfo>& output_attrs) {
+    if (outputs.size() != output_attrs.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < outputs.size(); ++i) {
+        const Tensor& tensor = outputs[i];
+        const RknnTensorInfo& attr = output_attrs[i];
+        if (
+            attr.n_elems == 0 ||
+            attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
+        ) {
+            return false;
+        }
+        const TensorFormat expected_fmt = MapFormat(attr.format);
+        if (expected_fmt == TensorFormat::NC1HWC2) {
+            return false;
+        }
+        if (expected_fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
+            return false;
+        }
+        const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
+        if (
+            !tensor.Validate().ok() ||
+            tensor.Desc().dtype != DataType::Float32 ||
+            tensor.Desc().dims != attr.dims ||
+            tensor.Desc().fmt != expected_fmt ||
+            tensor.SizeBytes() != expected_bytes ||
+            tensor.Desc().name != attr.name
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/**
  * 公共推理逻辑接口, 输入数据 inputs, 输出结果, 数据处理方式 consume
  */
 template <typename OutputConsumer>
@@ -521,7 +591,7 @@ void RknnContext::Reset() noexcept {
 /**
  * 校验并加载指定路径的 RKNN 模型, 初始化上下文并缓存输入输出张量属性
  */
-Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256) {
+Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256, bool compute_sha256) {
     if (model_path.empty()) {
         return Status::InvalidArgument("model path must not be empty");
     }
@@ -575,10 +645,13 @@ Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view
         if (in.gcount() != read_size) {
             return Status::IoError("short read while loading model: " + model_path);
         }
-        // 5. 直接在已读入内存的 model_bytes 上计算 SHA-256, 零额外磁盘 I/O，无 TOCTOU 竞态, 不匹配则在 rknn_init 前拦截
-        std::string actual_sha256 = ComputeSha256Hex(model_bytes.data(), model_bytes.size());
-        if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
-            return Status::RuntimeError("model SHA-256 mismatch: expected " + normalized_expected + ", got " + actual_sha256);
+        // 5. 仅在需要校验或显式要求指纹时, 直接在已读入内存的 model_bytes 上算 SHA-256 (零额外 I/O, 零 TOCTOU)
+        std::string actual_sha256;
+        if (!normalized_expected.empty() || compute_sha256) {
+            actual_sha256 = ComputeSha256Hex(model_bytes.data(), model_bytes.size());
+            if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
+                return Status::RuntimeError("model SHA-256 mismatch: expected " + normalized_expected + ", got " + actual_sha256);
+            }
         }
         // 6. 初始化模型
         rknn_context new_ctx = 0;
@@ -764,6 +837,10 @@ Status RknnContext::RunTensors(
             "RunTensors: input tensor count mismatch"
         );
     }
+    // 提前校验输出数量合法性
+    if (output_attrs_.empty() || output_attrs_.size() > std::numeric_limits<std::uint32_t>::max()) {
+        return Status::RuntimeError("RunTensors: invalid output tensor count");
+    }
     try {
         // 3. 创建 RKNN 输入数组
         std::vector<rknn_input> raw_inputs(inputs.size());
@@ -810,51 +887,85 @@ Status RknnContext::RunTensors(
             input.type = type;
             input.fmt = fmt;
         }
-        // 4. 临时输出容器
-        std::vector<Tensor> new_outputs;
-        new_outputs.reserve(output_attrs_.size());
-        const auto ctx = static_cast<rknn_context>(handle_);
-        // 5. 调用公共推理逻辑
-        Status status = RunWithInputs(
-            ctx,
-            raw_inputs.data(),
-            static_cast<std::uint32_t>(raw_inputs.size()),
-            output_attrs_,
-            [&new_outputs](const RknnTensorInfo& attr, const rknn_output& raw) -> Status {
-                // 构造通用输出张量描述
-                TensorDesc desc{
-                    attr.name,
-                    attr.dims,
-                    DataType::Float32,
-                    MapFormat(attr.format)
-                };
-                // 当前阶段不支持分块输出布局
-                if (desc.fmt == TensorFormat::NC1HWC2) {
-                    return Status::Unsupported("NC1HWC2 output is not supported");
-                }
-                // 未知布局不能冒充普通紧凑张量
-                if (desc.fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
-                    return Status::Unsupported("Unknown RKNN output format");
-                }
-                // 检查描述信息与实际输出是否一致
-                if (desc.NumElements() != attr.n_elems || desc.ByteSize() != raw.size) {
-                    return Status::RuntimeError("RunTensors: invalid output descriptor");
-                }
-                // 将 SDK 输出复制到独立 Tensor
-                Tensor tensor;
-                Status status = Tensor::FromBytes(desc, raw.buf, raw.size, tensor);
+        // 4. 判断走 复用路径 还是 首次分配路径
+        const bool reuse_outputs = OutputsCanReuse(outputs, output_attrs_);
+        std::vector<Tensor> allocated;
+        if (!reuse_outputs) {
+            allocated.reserve(output_attrs_.size());
+            for (const RknnTensorInfo& attr : output_attrs_) {
+                TensorDesc desc;
+                Status status = BuildOutputDesc(attr, desc);
                 if (!status.ok()) {
                     return status;
                 }
-                new_outputs.push_back(std::move(tensor));
-                return Status::Ok();
+                Tensor tensor;
+                // 使用不清零分配, 避免驱动写入前的无效双写
+                status = Tensor::AllocateUninitialized(std::move(desc), tensor);
+                if (!status.ok()) {
+                    return status;
+                }
+                allocated.push_back(std::move(tensor));
             }
-        );
-        if (!status.ok()) {
-            return status;
         }
-        // 6. 全部成功后才提交结果
-        outputs = std::move(new_outputs);
+        std::vector<Tensor>& target_outputs = reuse_outputs ? outputs : allocated;
+        // 5. 配置 rknn_output, 启用 is_prealloc = 1 直接写入目标 Tensor
+        std::vector<rknn_output> raw_outputs(output_attrs_.size());
+        for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
+            raw_outputs[i].index = static_cast<std::uint32_t>(i);
+            raw_outputs[i].want_float = 1;
+            raw_outputs[i].is_prealloc = 1;
+            raw_outputs[i].buf = target_outputs[i].MutableData<float>();
+            raw_outputs[i].size = static_cast<std::uint32_t>(target_outputs[i].SizeBytes());
+        }
+        const auto ctx = static_cast<rknn_context>(handle_);
+        const auto input_count = static_cast<std::uint32_t>(raw_inputs.size());
+        const auto output_count = static_cast<std::uint32_t>(raw_outputs.size());
+        // 6. 执行 rknn_inputs_set -> rknn_run -> rknn_outputs_get -> rknn_outputs_release
+        int ret = rknn_inputs_set(ctx, input_count, raw_inputs.data());
+        if (ret != RKNN_SUCC) {
+            return MapRknnError(ret, "rknn_inputs_set");
+        }
+        ret = rknn_run(ctx, nullptr);
+        if (ret != RKNN_SUCC) {
+            return MapRknnError(ret, "rknn_run");
+        }
+        ret = rknn_outputs_get(ctx, output_count, raw_outputs.data(), nullptr);
+        // 即使 is_prealloc = 1, 仍需通过 OutputReleaseGuard 调用 rknn_outputs_release 清理驱动内部状态
+        OutputReleaseGuard guard(ctx, output_count, raw_outputs.data(), ret == RKNN_SUCC);
+        if (ret != RKNN_SUCC) {
+            // 复用路径下已可能被部分写入, 清空避免调用方读到半残数据
+            if (reuse_outputs) {
+                outputs.clear();
+            }
+            return MapRknnError(ret, "rknn_outputs_get");
+        }
+        // 7. 校验驱动返回的实际输出字节数
+        for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
+            const std::size_t expected_bytes = static_cast<std::size_t>(output_attrs_[i].n_elems) * sizeof(float);
+            if (raw_outputs[i].buf == nullptr || raw_outputs[i].size != expected_bytes) {
+                (void)guard.Release();
+                if (reuse_outputs) {
+                    outputs.clear();
+                }
+                return Status::RuntimeError(
+                    "RunTensors: invalid float output " + std::to_string(i) +
+                    ": expected " + std::to_string(expected_bytes) +
+                    " bytes, got " + std::to_string(raw_outputs[i].size) +
+                    (raw_outputs[i].buf == nullptr ? " (null buffer)" : "")
+                );
+            }
+        }
+        const int release_ret = guard.Release();
+        if (release_ret != RKNN_SUCC) {
+            if (reuse_outputs) {
+                outputs.clear();
+            }
+            return MapRknnError(release_ret, "rknn_outputs_release");
+        }
+        // 8. 首次分配路径全部成功后才提交, 保证强异常安全
+        if (!reuse_outputs) {
+            outputs = std::move(allocated);
+        }
         return Status::Ok();
     } catch (const std::bad_alloc&) {
         return Status::RuntimeError("out of memory");

@@ -4,13 +4,16 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <unistd.h>
 #include <vector>
@@ -203,6 +206,21 @@ void WriteOptionalNumber(std::ostringstream& out, const std::optional<double>& v
     }
 }
 
+/**
+ * 读取 /sys/kernel/debug/rknpu/load (通常需要 root 权限), 无权限时返回 nullopt
+ * 注意: 不回退到 /sys/class/devfreq/27700000.npu/load, 因 RK3576 rknpu v0.9.7 在
+ * rknpu_ondemand 下无论空闲还是推理均恒定上报 "100@300000000Hz", 会污染压测报告。
+ */
+std::optional<double> ReadDebugfsRknpuLoad(const std::string& path) {
+    std::ifstream in(path);
+    if (!in) {
+        return std::nullopt;
+    }
+    std::ostringstream buffer;
+    buffer << in.rdbuf();
+    return SystemProbe::ParseRknpuLoad(buffer.str());
+}
+
 } // namespace
 
 /**
@@ -242,6 +260,7 @@ Status SystemProbe::Collect(SystemReport& out, const std::string& model_path) {
 HardwareSnapshot SystemProbe::CollectHardwareSnapshot() {
     HardwareSnapshot snapshot;
     snapshot.npu_frequency_mhz = ReadNpuFrequencyMhz();
+    snapshot.npu_load_pct = ReadDebugfsRknpuLoad("/sys/kernel/debug/rknpu/load");
     for (const auto& zone : ReadThermalZone()) {
         if (zone.type == "npu-thermal" && !snapshot.npu_temperature_c) {
             snapshot.npu_temperature_c = zone.temperature_c;
@@ -253,6 +272,44 @@ HardwareSnapshot SystemProbe::CollectHardwareSnapshot() {
         }
     }
     return snapshot;
+}
+
+/**
+ * 解析 /sys/kernel/debug/rknpu/load 文本, 兼容 "NPU load:  Core0: 45%, Core1: 43%,"、
+ * "Core0:45%, Core1:43%," 与单核 "NPU load:  12%" 等格式, 返回各核平均使用率 [0, 100]
+ */
+std::optional<double> SystemProbe::ParseRknpuLoad(std::string_view content) {
+    double sum = 0.0;
+    std::size_t count = 0;
+    std::istringstream stream{ std::string(content) };
+    std::string token;
+    while (stream >> token) {
+        const std::size_t pct_pos = token.find('%');
+        if (pct_pos == std::string::npos || pct_pos == 0) {
+            continue;
+        }
+        // 兼容 "Core0:45%," 这种冒号后无空格的格式: 若存在冒号则从冒号后开始截取
+        const std::size_t colon_pos = token.rfind(':', pct_pos - 1);
+        const std::size_t start = (colon_pos == std::string::npos) ? 0 : (colon_pos + 1);
+        if (start >= pct_pos) {
+            continue;
+        }
+        const std::string num_str = token.substr(start, pct_pos - start);
+        if (std::isspace(static_cast<unsigned char>(num_str.front())) != 0) {
+            continue;
+        }
+        char* end_ptr = nullptr;
+        const double val = std::strtod(num_str.c_str(), &end_ptr);
+        if (end_ptr == num_str.c_str() + num_str.size() &&
+            std::isfinite(val) && val >= 0.0 && val <= 100.0) {
+            sum += val;
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return std::nullopt;
+    }
+    return sum / static_cast<double>(count);
 }
 
 /**

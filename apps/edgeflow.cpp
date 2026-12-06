@@ -337,7 +337,8 @@ int InferImage(const InferOptions& options) {
         return kExitHealthFailed;
     }
     std::cout << "Model load: " << load_time.count() << " ms\n"
-              << "Model SHA-256: " << backend.model_sha256() << '\n'
+              << "Model SHA-256: "
+              << (backend.model_sha256().empty() ? "(skipped)" : backend.model_sha256()) << '\n'
               << "RKNN SDK: " << version.api_version
               << "\nDriver: " << version.drv_version << '\n';
     // 4. 输出 Tensor 数据
@@ -385,7 +386,7 @@ int InferImage(const InferOptions& options) {
     }
     // 6. 预热, 不采集耗时样本
     for (std::size_t i = 0; i < options.warmup; ++i) {
-        output_tensors.clear();
+        // output_tensors.clear();
         status = backend.Run(inputs, output_tensors);
         if (!status.ok()) {
             std::cerr << "edgeflow infer: warmup " << i + 1 << " failed: " << status.message() << '\n';
@@ -394,7 +395,7 @@ int InferImage(const InferOptions& options) {
     }
     // 7. 正式计时, 每次调用单独测量
     for (std::size_t i = 0; i < options.runs; ++i) {
-        output_tensors.clear();
+        // output_tensors.clear();
         const auto start = std::chrono::steady_clock::now();
         status = backend.Run(inputs, output_tensors);
         const auto end = std::chrono::steady_clock::now();

@@ -1,0 +1,61 @@
+{
+  "options": {
+    "warmup_runs": 20,
+    "timed_runs": 5000,
+    "model_path": "./models/yolov8n.rknn",
+    "model_sha256": "",
+    "model_load_ms": 50.203333,
+    "input_source": "./models/bus.jpg",
+    "sdk_version": "2.0.0b0 (35a6907d79@2024-03-24T10:31:14)",
+    "driver_version": "0.9.7",
+    "core_mask": "auto"
+  },
+  "backend": {
+    "name": "rknn",
+    "inputs": [
+      {"name": "images", "dtype": "UInt8", "shape": [1, 640, 640, 3]}
+    ],
+    "outputs": [
+      {"name": "318", "dtype": "Float32", "shape": [1, 64, 80, 80]},
+      {"name": "onnx::ReduceSum_326", "dtype": "Float32", "shape": [1, 80, 80, 80]},
+      {"name": "331", "dtype": "Float32", "shape": [1, 1, 80, 80]},
+      {"name": "338", "dtype": "Float32", "shape": [1, 64, 40, 40]},
+      {"name": "onnx::ReduceSum_346", "dtype": "Float32", "shape": [1, 80, 40, 40]},
+      {"name": "350", "dtype": "Float32", "shape": [1, 1, 40, 40]},
+      {"name": "357", "dtype": "Float32", "shape": [1, 64, 20, 20]},
+      {"name": "onnx::ReduceSum_365", "dtype": "Float32", "shape": [1, 80, 20, 20]},
+      {"name": "369", "dtype": "Float32", "shape": [1, 1, 20, 20]}
+    ]
+  },
+  "throughput": {
+    "total_wall_ms": 212053.667642,
+    "wall_throughput_fps": 23.5789366701323
+  },
+  "latency": {
+    "min_ms": 33.007208,
+    "mean_ms": 42.4091692591999,
+    "p50_ms": 40.509875,
+    "p95_ms": 49.081375,
+    "p99_ms": 53.415834,
+    "max_ms": 61.444667,
+    "throughput_fps": 23.5798063830988
+  },
+  "process": {
+    "before": {"vm_rss_kib": 26696, "vm_hwm_kib": 26696, "open_fds": 17, "cpu_user_ms": 195.522, "cpu_sys_ms": 129.044},
+    "after": {"vm_rss_kib": 26696, "vm_hwm_kib": 26696, "open_fds": 17, "cpu_user_ms": 45518.003, "cpu_sys_ms": 12210.262},
+    "delta": {
+      "vm_rss_delta_kib": 0,
+      "peak_vm_hwm_kib": 26696,
+      "open_fds_delta": 0,
+      "cpu_user_ms": 45322.481,
+      "cpu_sys_ms": 12081.218,
+      "cpu_total_ms": 57403.699,
+      "cpu_usage_pct": 27.0703636670467
+    }
+  },
+  "telemetry": {
+    "before": {"npu_frequency_mhz": 300, "npu_temperature_c": 37, "soc_temperature_c": 37, "npu_load_pct": 0},
+    "active": {"npu_frequency_mhz": 300, "npu_temperature_c": 40.692, "soc_temperature_c": 40.692, "npu_load_pct": 32.5},
+    "after": {"npu_frequency_mhz": 300, "npu_temperature_c": 40.692, "soc_temperature_c": 41.615, "npu_load_pct": 32.5}
+  }
+}

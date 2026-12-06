@@ -3,6 +3,7 @@
 #include "edgeflow/core/status.h"
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace edgeflow {
@@ -27,6 +28,7 @@ struct HardwareSnapshot {
     std::optional<double> npu_frequency_mhz; // /sys/class/devfreq/27700000.npu/cur_freq
     std::optional<double> npu_temperature_c; // type == "npu-thermal" 的温度
     std::optional<double> soc_temperature_c; // type == "soc-thermal" 的温度
+    std::optional<double> npu_load_pct;      // NPU 的硬件使用率
 };
 
 // 完整设备探测报告
@@ -47,6 +49,8 @@ public:
 
     static Status Collect(SystemReport& out, const std::string& model_path = kDefaultModelPath);
     static HardwareSnapshot CollectHardwareSnapshot();
+    // 解析 /sys/kernel/debug/rknpu/load 文本, 返回各核平均使用率 [0, 100]
+    static std::optional<double> ParseRknpuLoad(std::string_view content);
 };
 
 } // namespace edgeflow
