@@ -114,6 +114,10 @@ endif()
 # 9. 命令行程序
 add_executable(edgeflow
     apps/edgeflow.cpp
+    apps/cli_common.cpp
+    apps/cmd_doctor.cpp
+    apps/cmd_infer.cpp
+    apps/cmd_bench.cpp
 )
 
 target_link_libraries(edgeflow

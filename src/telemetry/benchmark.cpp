@@ -94,7 +94,6 @@ Status RunBenchmark(
         report.telemetry_before = SystemProbe::CollectHardwareSnapshot();
         // 4. 预热阶段, 让驱动缓存和 outputs 容量进入稳态
         for (std::size_t i = 0; i < options.warmup_runs; ++i) {
-            // outputs.clear();
             const Status status = backend.Run(inputs, outputs);
             if (!status.ok()) {
                 return status;
@@ -109,7 +108,6 @@ Status RunBenchmark(
         const std::size_t mid_index = options.timed_runs / 2;
         const auto wall_start = SteadyClock::now();
         for (std::size_t i = 0; i < options.timed_runs; ++i) {
-            // outputs.clear();
             const auto iter_start = SteadyClock::now();
             const Status status = backend.Run(inputs, outputs);
             const auto iter_end = SteadyClock::now();

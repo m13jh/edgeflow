@@ -1,0 +1,115 @@
+#include "cli_common.h"
+
+#include <cctype>
+#include <cerrno>
+#include <charconv>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <system_error>
+
+namespace edgeflow::cli {
+
+bool ParseSize(std::string_view text, std::size_t& out) {
+    if (text.empty()) {
+        return false;
+    }
+    std::size_t value = 0;
+    const char* end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    if (result.ec != std::errc{} || result.ptr != end) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool ParseFloat(const char* text, float& out) noexcept {
+    if (text == nullptr || text[0] == '\0' || std::isspace(static_cast<unsigned char>(text[0])) != 0) {
+        return false;
+    }
+    errno = 0;
+    char* end = nullptr;
+    const float value = std::strtof(text, &end);
+    if (end == text || *end != '\0' || errno == ERANGE || !std::isfinite(value)) {
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+void PrintUsage(std::ostream& os) {
+    os << "EdgeFlow - edge AI runtime diagnostic CLI\n\n"
+       << "Usage:\n"
+       << "  edgeflow version\n"
+       << "  edgeflow doctor [--model <path>]\n"
+       << "  edgeflow infer [--model <path>] [--sha256 <hex>] --input <jpeg>\n"
+       << "                 [--task <auto|classify|detect>] [--conf-thres <float>] [--iou-thres <float>]\n"
+       << "                 [--warmup <N>] [--runs <N>] [--topk <K>]\n"
+       << "  edgeflow bench rknn [--model <path>] [--sha256 <hex>] [--input <jpeg>]\n"
+       << "                      [--core-mask <auto|0|1|0_1>]\n"
+       << "                      [--warmup <N>] [--runs <N>] [--output <json_path>]\n"
+       << "  edgeflow --help\n\n"
+       << "Commands:\n"
+       << "  version  Show version, commit, build type, architecture, backend flags\n"
+       << "  doctor   Print a JSON device report to stdout\n"
+       << "  infer    Run image inference and report latency\n\n"
+       << "  bench    Run hardware benchmark and output a JSON report\n\n"
+       << "Infer options:\n"
+       << "  --model <path>  RKNN model (default: built-in model path)\n"
+       << "  --sha256 <hex>  Expected 64-char hex SHA-256 of the model\n"
+       << "  --input <jpeg>  Input JPEG image (required)\n"
+       << "  --warmup <N>    Warmup iterations, N >= 0 (default: 0)\n"
+       << "  --runs <N>      Timed iterations, N >= 1 (default: 1)\n"
+       << "  --topk <K>      Number of predictions for single output, K >= 1 (default: 5)\n"
+       << "  --task <mode>   Postprocess task: auto, classify, detect (default: auto)\n"
+       << "  --conf-thres <F> Detection confidence threshold in (0.0, 1.0] (default: 0.25)\n"
+       << "  --iou-thres <F>  Detection NMS IoU threshold in [0.0, 1.0] (default: 0.45)\n\n"
+       << "Bench rknn options:\n"
+       << "  --model <path>             RKNN model (default: built-in model path)\n"
+       << "  --sha256 <hex>             Expected 64-char hex SHA-256 of the model\n"
+       << "  --input <jpeg>             Optional input JPEG (omit to use synthetic tensors)\n"
+       << "  --core-mask <auto|0|1|0_1> NPU core mask (default: auto)\n"
+       << "  --warmup <N>               Warmup iterations, N >= 0 (default: 20)\n"
+       << "  --runs <N>                 Timed iterations, N >= 1 (default: 10000)\n"
+       << "  --output <json_path>       Write JSON report to file instead of stdout\n\n"
+       << "Exit codes:\n"
+       << "  0  Success (doctor: required checks passed)\n"
+       << "  1  Probe or inference failure\n"
+       << "  2  Invalid command-line arguments\n";
+}
+
+void PrintVersion() {
+    std::cout << "EdgeFlow " << EDGEFLOW_VERSION << '\n'
+              << "Git commit: " << EDGEFLOW_GIT_COMMIT << '\n'
+              << "Build type: " << EDGEFLOW_BUILD_TYPE << '\n'
+              << "Target architecture: " << EDGEFLOW_TARGET_ARCH << '\n'
+              << "RKNN backend: " << (EDGEFLOW_WITH_RKNN ? "ON" : "OFF") << '\n'
+              << "RGA backend: " << (EDGEFLOW_WITH_RGA ? "ON" : "OFF") << '\n';
+}
+
+bool CheckImageShape(
+    const TensorDesc& input,
+    const RgbImage& image,
+    const char* cmd_prefix
+) {
+    const auto& dims = input.dims;
+    const bool nhwc = (input.fmt == TensorFormat::NHWC);
+    if ((!nhwc && input.fmt != TensorFormat::NCHW) || dims.size() != 4 ||
+        dims[0] != 1 || dims[nhwc ? 3 : 1] != 3) {
+        std::cerr << cmd_prefix << ": expected a single RGB image tensor "
+                                   "with batch=1 and 3 channels (NHWC or NCHW)\n";
+        return false;
+    }
+    const auto height = dims[nhwc ? 1 : 2];
+    const auto width = dims[nhwc ? 2 : 3];
+    if (image.width != width || image.height != height) {
+        std::cerr << cmd_prefix << ": JPEG is " << image.width << 'x' << image.height
+                  << ", model expects " << width << 'x' << height
+                  << " (width x height); automatic resizing is disabled\n";
+        return false;
+    }
+    return true;
+}
+
+} // namespace edgeflow::cli

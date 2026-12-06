@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Format (clang-format-18)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install clang-format-18
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-format-18
+
+      - name: Check C/C++ formatting
+        run: |
+          find apps benchmarks include src tests \
+            \( -name '*.h' -o -name '*.hpp' -o -name '*.cpp' \) -print0 \
+            | xargs -0 -r clang-format-18 --dry-run --Werror
+
+  build-and-test:
+    name: Build & Test (${{ matrix.build_type }}, x86_64 offline)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        build_type: [Debug, Release]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            ninja-build \
+            g++ \
+            libjpeg-dev
+
+      - name: Configure (${{ matrix.build_type }}, RKNN=OFF, RGA=OFF)
+        run: |
+          cmake -S . -B "build/ci-${{ matrix.build_type }}" -G Ninja \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DEDGEFLOW_WITH_RKNN=OFF \
+            -DEDGEFLOW_WITH_RGA=OFF
+
+      - name: Build
+        run: cmake --build "build/ci-${{ matrix.build_type }}" --parallel
+
+      - name: Run CTest
+        run: ctest --test-dir "build/ci-${{ matrix.build_type }}" --output-on-failure

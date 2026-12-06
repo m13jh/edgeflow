@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -459,83 +458,6 @@ bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<RknnT
     return true;
 }
 
-/**
- * 公共推理逻辑接口, 输入数据 inputs, 输出结果, 数据处理方式 consume
- */
-template <typename OutputConsumer>
-Status RunWithInputs(
-    rknn_context ctx,
-    rknn_input* inputs,
-    std::uint32_t input_count,
-    const std::vector<RknnTensorInfo>& output_attrs,
-    OutputConsumer&& consume
-) {
-    if (output_attrs.empty() || output_attrs.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::RuntimeError("Invalid RKNN output tensor count");
-    }
-    // 1. 提前准备输出描述数组
-    std::vector<rknn_output> raw_outputs(output_attrs.size());
-    for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
-        raw_outputs[i].index = static_cast<std::uint32_t>(i);
-        raw_outputs[i].want_float = 1;  // 输出 float 类型
-        raw_outputs[i].is_prealloc = 0; // 自动分配内存
-    }
-    const auto count = static_cast<std::uint32_t>(raw_outputs.size());
-    // 2. 设置所有输入
-    int ret = rknn_inputs_set(ctx, input_count, inputs);
-    if (ret != RKNN_SUCC) {
-        return MapRknnError(ret, "rknn_inputs_set");
-    }
-    // 3. 执行 rknn_run
-    ret = rknn_run(ctx, nullptr);
-    if (ret != RKNN_SUCC) {
-        return MapRknnError(ret, "rknn_run");
-    }
-    // 4. 获取输出
-    ret = rknn_outputs_get(ctx, count, raw_outputs.data(), nullptr);
-    const bool any_buffer = std::any_of(raw_outputs.begin(), raw_outputs.end(), [](const rknn_output& item) {
-        return item.buf != nullptr;
-    });
-    // RAII 管理资源, rknn_outputs_get 要配合 rknn_outputs_release 使用
-    // ret == RKNN_SUCC || any_buffer, rknn_outputs_get 成功或者部分成功
-    OutputReleaseGuard guard(ctx, count, raw_outputs.data(), ret == RKNN_SUCC || any_buffer);
-    if (ret != RKNN_SUCC) {
-        return MapRknnError(ret, "rknn_outputs_get");
-    }
-    // 5. 检查并处理每个输出
-    for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
-        const RknnTensorInfo& attr = output_attrs[i];
-        const rknn_output& raw = raw_outputs[i];
-        // 不为 0, 不能超出 uint32_t 表示范围
-        if (
-            attr.n_elems == 0 ||
-            attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
-        ) {
-            return Status::RuntimeError("RunWithInputs: invalid element count for output " + std::to_string(i));
-        }
-        const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
-        if (raw.buf == nullptr || raw.size != expected_bytes) {
-            return Status::RuntimeError(
-                "RunWithInputs: invalid float output " + std::to_string(i) +
-                ": expected " + std::to_string(expected_bytes) +
-                " bytes, got " + std::to_string(raw.size) +
-                (raw.buf == nullptr ? " (null buffer)" : "")
-            );
-        }
-        // 由调用者决定如何保存输出
-        Status status = consume(attr, raw);
-        if (!status.ok()) {
-            return status;
-        }
-    }
-    // 6. 这里不是重复释放, 而是检查是否释放成功
-    const int release_ret = guard.Release();
-    if (release_ret != RKNN_SUCC) {
-        return MapRknnError(release_ret, "rknn_outputs_release");
-    }
-    return Status::Ok();
-}
-
 } // namespace
 
 /**
@@ -704,123 +626,6 @@ Status RknnContext::QuerySdkVersion(RknnSdkVersion& out) const {
 }
 
 /**
- * 使用单路 NHWC 格式的 RGB uint8 输入执行一次 RKNN 推理, 并以 float 数组返回所有输出张量
- * todo 可以用 RunTensors, RunWithInputs 替换接口, 这里暂时先不实现
- */
-Status RknnContext::RunRgbUint8(
-    const std::uint8_t* input_data,
-    std::size_t input_size,
-    std::vector<std::vector<float>>& outputs
-) {
-    // 1. 判断模型是否加载
-    if (!IsLoaded()) {
-        return Status::RuntimeError("RunRgbUint8: RKNN model is not loaded");
-    }
-    // 2. 检查数据
-    if (input_attrs_.size() != 1) {
-        return Status::InvalidArgument(
-            "RunRgbUint8 requires exactly one input tensor; got " +
-            std::to_string(input_attrs_.size())
-        );
-    }
-    if (input_data == nullptr) {
-        return Status::InvalidArgument("RunRgbUint8: input_data is null");
-    }
-    // tocheck 上限与非空校验
-    if (input_size == 0 || input_size > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::InvalidArgument("RunRgbUint8: invalid input size");
-    }
-    const std::size_t expected_bytes = static_cast<std::size_t>(input_attrs_[0].n_elems) * sizeof(std::uint8_t);
-    if (input_size != expected_bytes) {
-        return Status::InvalidArgument(
-            "RunRgbUint8: input size mismatch: got " +
-            std::to_string(input_size) +
-            ", expected " +
-            std::to_string(expected_bytes)
-        );
-    }
-    if (output_attrs_.empty() || output_attrs_.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return Status::RuntimeError("RunRgbUint8: invalid output tensor count");
-    }
-    const auto ctx = static_cast<rknn_context>(handle_);
-    try {
-        // 3. 配置输入数据结构体
-        rknn_input input{};
-        input.index = 0;
-        input.buf = const_cast<std::uint8_t*>(input_data);
-        input.size = static_cast<std::uint32_t>(input_size);
-        input.pass_through = 0; // 不使用 pass_through 方式
-        input.type = RKNN_TENSOR_UINT8;
-        input.fmt = RKNN_TENSOR_NHWC;
-        int ret = rknn_inputs_set(ctx, 1, &input);
-        if (ret != RKNN_SUCC) {
-            return MapRknnError(ret, "rknn_inputs_set");
-        }
-        // 4. 执行 rknn_run
-        ret = rknn_run(ctx, nullptr);
-        if (ret != RKNN_SUCC) {
-            return MapRknnError(ret, "rknn_run");
-        }
-        // 5. 配置输出结构体
-        std::vector<rknn_output> raw_outputs(output_attrs_.size());
-        for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
-            raw_outputs[i].index = static_cast<std::uint32_t>(i);
-            raw_outputs[i].want_float = 1;  // 输出为 float 类型
-            raw_outputs[i].is_prealloc = 0; // 自动申请内存
-        }
-        const auto count = static_cast<std::uint32_t>(raw_outputs.size());
-        // 6. 获得输出数据结构体
-        ret = rknn_outputs_get(ctx, count, raw_outputs.data(), nullptr);
-        const bool any_buffer = std::any_of(raw_outputs.begin(), raw_outputs.end(), [](const rknn_output& item) {
-            return item.buf != nullptr;
-        });
-        // RAII 管理资源, rknn_outputs_get 要配合 rknn_outputs_release 使用
-        // ret == RKNN_SUCC || any_buffer, rknn_outputs_get 成功或者部分成功
-        OutputReleaseGuard guard(ctx, count, raw_outputs.data(), ret == RKNN_SUCC || any_buffer);
-        if (ret != RKNN_SUCC) {
-            return MapRknnError(ret, "rknn_outputs_get");
-        }
-        // 7. 提取输出数据
-        std::vector<std::vector<float>> new_outputs;
-        new_outputs.reserve(raw_outputs.size());
-        for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
-            const auto& attr = output_attrs_[i];
-            const auto& raw = raw_outputs[i];
-            // 不为 0, 不能超出 uint32_t 表示范围
-            if (
-                attr.n_elems == 0 ||
-                attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
-            ) {
-                return Status::RuntimeError("RunRgbUint8: invalid element count for output " + std::to_string(i));
-            }
-            const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
-            if (raw.buf == nullptr || raw.size != expected_bytes) {
-                return Status::RuntimeError(
-                    "RunRgbUint8: invalid float output " + std::to_string(i) +
-                    ": expected " + std::to_string(expected_bytes) +
-                    " bytes, got " + std::to_string(raw.size) +
-                    (raw.buf == nullptr ? " (null buffer)" : "")
-                );
-            }
-            std::vector<float> values(attr.n_elems);
-            std::memcpy(values.data(), raw.buf, expected_bytes);
-            new_outputs.push_back(std::move(values));
-        }
-        // 这里不是重复释放, 而是检查是否释放成功
-        const int release_ret = guard.Release();
-        if (release_ret != RKNN_SUCC) {
-            return MapRknnError(release_ret, "rknn_outputs_release");
-        }
-        outputs = std::move(new_outputs);
-        return Status::Ok();
-    } catch (const std::bad_alloc&) {
-        return Status::RuntimeError("out of memory");
-    } catch (const std::length_error& e) {
-        return Status::RuntimeError("RunRgbUint8: allocation failed: " + std::string(e.what()));
-    }
-}
-
-/**
  * 多个输入 inputs, 多个输出 outputs
  */
 Status RknnContext::RunTensors(
@@ -843,6 +648,7 @@ Status RknnContext::RunTensors(
     }
     try {
         // 3. 创建 RKNN 输入数组
+        // TODO(perf): 当前每帧会做一次小型堆分配; 实测单线程开销可忽略, 后续 P3 多线程压测若出现分配器竞争再改为复用缓冲
         std::vector<rknn_input> raw_inputs(inputs.size());
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const Tensor& tensor = inputs[i];
@@ -909,6 +715,7 @@ Status RknnContext::RunTensors(
         }
         std::vector<Tensor>& target_outputs = reuse_outputs ? outputs : allocated;
         // 5. 配置 rknn_output, 启用 is_prealloc = 1 直接写入目标 Tensor
+        // TODO(perf): 同 raw_inputs, 后续若有并发分配器竞争再复用缓冲
         std::vector<rknn_output> raw_outputs(output_attrs_.size());
         for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
             raw_outputs[i].index = static_cast<std::uint32_t>(i);

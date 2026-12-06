@@ -45,7 +45,6 @@ public:
     RknnContext& operator=(RknnContext&& other) noexcept;
     Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "", bool compute_sha256 = false);
     Status QuerySdkVersion(RknnSdkVersion& out) const;
-    Status RunRgbUint8(const std::uint8_t* input_data, std::size_t input_size, std::vector<std::vector<float>>& outputs);
     void Reset() noexcept;
     // 通用推理接口，支持多输入和多输出
     Status RunTensors(const std::vector<Tensor>& inputs, std::vector<Tensor>& outputs);

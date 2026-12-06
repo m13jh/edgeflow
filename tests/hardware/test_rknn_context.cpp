@@ -112,9 +112,9 @@ void TestEmptyContextLifecycle() {
     CHECK(!ver_status.ok());
     CHECK(ver_status.code() == edgeflow::ErrorCode::RuntimeError);
 
-    const std::uint8_t dummy_byte = 0;
-    std::vector<std::vector<float>> outputs;
-    const auto run_status = ctx.RunRgbUint8(&dummy_byte, 1, outputs);
+    const std::vector<edgeflow::Tensor> inputs;
+    std::vector<edgeflow::Tensor> outputs;
+    const auto run_status = ctx.RunTensors(inputs, outputs);
     CHECK(!run_status.ok());
     CHECK(run_status.code() == edgeflow::ErrorCode::RuntimeError);
 
@@ -242,7 +242,7 @@ void TestBoardModelLifecycleAndMoveSemantics() {
 }
 
 /**
- * 4. 测试 RunRgbUint8 参数边界拦截与 dog_224x224.jpg 实机推理精度对齐
+ * 4. 测试 RunTensors 参数边界拦截与 dog_224x224.jpg 实机推理精度对齐
  */
 void TestInferenceValidationAndAccuracy() {
     edgeflow::RknnContext ctx;
@@ -252,26 +252,42 @@ void TestInferenceValidationAndAccuracy() {
         return;
     }
 
-    const std::size_t expected_bytes = ctx.inputs()[0].n_elems;
-    std::vector<std::vector<float>> outputs;
+    const auto& input_attr = ctx.inputs()[0];
+    const std::size_t expected_bytes = input_attr.n_elems;
+    std::vector<edgeflow::Tensor> outputs;
 
-    // 4.1 空指针输入 -> InvalidArgument
-    const auto null_status = ctx.RunRgbUint8(nullptr, expected_bytes, outputs);
-    CHECK(!null_status.ok());
-    CHECK(null_status.code() == edgeflow::ErrorCode::InvalidArgument);
+    // 4.1 空输入列表 -> InvalidArgument
+    {
+        const std::vector<edgeflow::Tensor> empty_inputs;
+        const auto status = ctx.RunTensors(empty_inputs, outputs);
+        CHECK(!status.ok());
+        CHECK(status.code() == edgeflow::ErrorCode::InvalidArgument);
+    }
 
-    // 4.2 0 字节输入 -> InvalidArgument
-    const std::uint8_t one_byte = 0;
-    const auto zero_len_status = ctx.RunRgbUint8(&one_byte, 0, outputs);
-    CHECK(!zero_len_status.ok());
-    CHECK(zero_len_status.code() == edgeflow::ErrorCode::InvalidArgument);
+    // 4.2 未初始化空张量 -> InvalidArgument
+    {
+        std::vector<edgeflow::Tensor> uninit_inputs(1);
+        const auto status = ctx.RunTensors(uninit_inputs, outputs);
+        CHECK(!status.ok());
+        CHECK(status.code() == edgeflow::ErrorCode::InvalidArgument);
+    }
 
-    // 4.3 长度不匹配输入 -> InvalidArgument
-    const std::vector<std::uint8_t> wrong_buf(100, 0);
-    const auto wrong_len_status =
-        ctx.RunRgbUint8(wrong_buf.data(), wrong_buf.size(), outputs);
-    CHECK(!wrong_len_status.ok());
-    CHECK(wrong_len_status.code() == edgeflow::ErrorCode::InvalidArgument);
+    // 4.3 尺寸不匹配张量 -> InvalidArgument
+    {
+        edgeflow::Tensor wrong_tensor;
+        const auto alloc_status = edgeflow::Tensor::Allocate(
+            { input_attr.name, { 1, 100, 100, 3 }, edgeflow::DataType::UInt8, edgeflow::TensorFormat::NHWC },
+            wrong_tensor
+        );
+        CHECK(alloc_status.ok());
+        if (alloc_status.ok()) {
+            std::vector<edgeflow::Tensor> wrong_inputs;
+            wrong_inputs.push_back(std::move(wrong_tensor));
+            const auto status = ctx.RunTensors(wrong_inputs, outputs);
+            CHECK(!status.ok());
+            CHECK(status.code() == edgeflow::ErrorCode::InvalidArgument);
+        }
+    }
 
     // 4.4 实机样本图推理并与 rknn_common_test 基线（Top-1 类别 156，分数 ~0.935）对齐
     std::error_code ec;
@@ -288,8 +304,24 @@ void TestInferenceValidationAndAccuracy() {
     }
     CHECK(dog.data.size() == expected_bytes);
 
-    const auto infer_status =
-        ctx.RunRgbUint8(dog.data.data(), dog.data.size(), outputs);
+    edgeflow::Tensor dog_tensor;
+    const auto tensor_status = edgeflow::Tensor::FromBytes(
+        { input_attr.name,
+          { 1, static_cast<std::uint32_t>(dog.height), static_cast<std::uint32_t>(dog.width), 3 },
+          edgeflow::DataType::UInt8,
+          edgeflow::TensorFormat::NHWC },
+        dog.data.data(),
+        dog.data.size(),
+        dog_tensor
+    );
+    CHECK(tensor_status.ok());
+    if (!tensor_status.ok()) {
+        return;
+    }
+
+    std::vector<edgeflow::Tensor> inputs;
+    inputs.push_back(std::move(dog_tensor));
+    const auto infer_status = ctx.RunTensors(inputs, outputs);
     CHECK(infer_status.ok());
     if (!infer_status.ok()) {
         return;
@@ -297,17 +329,19 @@ void TestInferenceValidationAndAccuracy() {
 
     CHECK(outputs.size() == 1);
     if (outputs.size() == 1) {
-        const auto& scores = outputs[0];
-        CHECK(scores.size() == 1001U);
-        const bool all_finite = std::all_of(scores.begin(), scores.end(), [](float v) {
-            return std::isfinite(v);
-        });
-        CHECK(all_finite);
+        const auto& out_tensor = outputs[0];
+        CHECK(out_tensor.Validate().ok());
+        CHECK(out_tensor.Desc().NumElements() == 1001U);
+        const float* scores = out_tensor.Data<float>();
+        CHECK(scores != nullptr);
+        if (scores != nullptr && out_tensor.Desc().NumElements() == 1001U) {
+            const bool all_finite = std::all_of(scores, scores + 1001U, [](float v) {
+                return std::isfinite(v);
+            });
+            CHECK(all_finite);
 
-        if (!scores.empty()) {
-            const auto best_it = std::max_element(scores.begin(), scores.end());
-            const auto best_index =
-                static_cast<std::size_t>(std::distance(scores.begin(), best_it));
+            const auto* best_it = std::max_element(scores, scores + 1001U);
+            const auto best_index = static_cast<std::size_t>(best_it - scores);
             // 对齐 rknn_common_test 基线：Top-1 为类别 156 (Blenheim spaniel)，置信度约 0.935
             CHECK(best_index == 156U);
             CHECK(*best_it > 0.90f);
@@ -477,7 +511,6 @@ void TestRknnBackendMobileNetInference() {
     CHECK(ProcessProbe::CollectSelf(proc_before).ok());
     const void* first_ptr = outputs[0].RawData();
     for (int iter = 0; iter < 20; ++iter) {
-        // outputs.clear();
         CHECK(iface.Run(inputs, outputs).ok());
     }
     CHECK(outputs[0].RawData() == first_ptr);

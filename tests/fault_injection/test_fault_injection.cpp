@@ -170,7 +170,8 @@ void TestRuntimeFaultStormZeroFdLeak() {
         Tensor::Allocate(
             { "bad", { 1, 64, 64, 3 }, DataType::UInt8, TensorFormat::NHWC },
             wrong_shape_tensor
-        ).ok()
+        )
+            .ok()
     );
     std::vector<Tensor> bad_shape_inputs;
     bad_shape_inputs.push_back(std::move(wrong_shape_tensor));

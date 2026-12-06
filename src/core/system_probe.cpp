@@ -98,7 +98,7 @@ Status ReadMemory(double& total_mib, double& available_mib) {
     // 1. 打开内存文件
     std::ifstream in("/proc/meminfo");
     if (!in) {
-        return Status::IoError("无法读取 /proc/meminfo");
+        return Status::IoError("failed to open /proc/meminfo");
     }
     std::optional<std::uint64_t> total_kib;
     std::optional<std::uint64_t> available_kib;
@@ -122,7 +122,7 @@ Status ReadMemory(double& total_mib, double& available_mib) {
     }
 
     if (!total_kib || !available_kib) {
-        return Status::IoError("无法解析 /proc/meminfo 中的 MemTotal 或 MemAvailable");
+        return Status::IoError("failed to parse MemTotal or MemAvailable from /proc/meminfo");
     }
     total_mib = static_cast<double>(*total_kib) / 1024.0;
     available_mib = static_cast<double>(*available_kib) / 1024.0;
@@ -228,7 +228,7 @@ std::optional<double> ReadDebugfsRknpuLoad(const std::string& path) {
  */
 Status SystemProbe::Collect(SystemReport& out, const std::string& model_path) {
     if (model_path.empty()) {
-        return Status::InvalidArgument("模型路径不能为空");
+        return Status::InvalidArgument("model path must not be empty");
     }
     SystemReport report;
     const Status memory_status = ReadMemory(report.mem_total_mib, report.mem_available_mib);

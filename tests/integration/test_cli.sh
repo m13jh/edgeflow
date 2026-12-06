@@ -112,8 +112,8 @@ if [ "$rknn_enabled" -eq 1 ] && [ -r "$default_model" ] && [ -r "$dog_jpg" ] && 
     fi
     if command -v python3 >/dev/null 2>&1; then
         bench_json=$("$EDGEFLOW" bench rknn --model "$default_model" --input "$dog_jpg" --warmup 1 --runs 2)
-        if printf '%s' "$bench_json" | python3 -c "import json, sys; d = json.load(sys.stdin); assert 'cpu_usage_pct' in d['process']['delta'] and 'npu_load_pct' in d['telemetry']['active']"; then
-            echo "[PASS] edgeflow bench rknn emitted valid JSON with CPU and NPU load fields"
+        if printf '%s' "$bench_json" | python3 -c "import json, sys; d = json.load(sys.stdin); h = d['options']['model_sha256']; assert len(h) == 64 and all(c in '0123456789abcdef' for c in h) and 'cpu_usage_pct' in d['process']['delta'] and 'npu_load_pct' in d['telemetry']['active']"; then
+            echo "[PASS] edgeflow bench rknn emitted valid JSON with SHA-256, CPU and NPU load fields"
         else
             echo "[FAIL] edgeflow bench rknn JSON validation failed" >&2
             echo "$bench_json" >&2
