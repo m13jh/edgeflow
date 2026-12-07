@@ -44,7 +44,8 @@ void PrintUsage(std::ostream& os) {
        << "  edgeflow version\n"
        << "  edgeflow doctor [--model <path>]\n"
        << "  edgeflow infer [--model <path>] [--sha256 <hex>] --input <jpeg>\n"
-       << "                 [--task <auto|classify|detect>] [--conf-thres <float>] [--iou-thres <float>]\n"
+       << "                 [--task <auto|classify|detect>] [--resize <auto|stretch|letterbox>]\n"
+       << "                 [--conf-thres <float>] [--iou-thres <float>]\n"
        << "                 [--warmup <N>] [--runs <N>] [--topk <K>]\n"
        << "  edgeflow bench rknn [--model <path>] [--sha256 <hex>] [--input <jpeg>]\n"
        << "                      [--core-mask <auto|0|1|0_1>]\n"
@@ -63,6 +64,7 @@ void PrintUsage(std::ostream& os) {
        << "  --runs <N>      Timed iterations, N >= 1 (default: 1)\n"
        << "  --topk <K>      Number of predictions for single output, K >= 1 (default: 5)\n"
        << "  --task <mode>   Postprocess task: auto, classify, detect (default: auto)\n"
+       << "  --resize <mode> Resize mode: auto, stretch, letterbox (default: auto)\n"
        << "  --conf-thres <F> Detection confidence threshold in (0.0, 1.0] (default: 0.25)\n"
        << "  --iou-thres <F>  Detection NMS IoU threshold in [0.0, 1.0] (default: 0.45)\n\n"
        << "Bench rknn options:\n"
@@ -88,9 +90,11 @@ void PrintVersion() {
               << "RGA backend: " << (EDGEFLOW_WITH_RGA ? "ON" : "OFF") << '\n';
 }
 
-bool CheckImageShape(
+// 仅校验模型输入张量格式与通道数, 并提取模型期望的 (model_width, model_height)
+bool ExtractImageInputShape(
     const TensorDesc& input,
-    const RgbImage& image,
+    std::uint32_t& model_width,
+    std::uint32_t& model_height,
     const char* cmd_prefix
 ) {
     const auto& dims = input.dims;
@@ -103,6 +107,26 @@ bool CheckImageShape(
     }
     const auto height = dims[nhwc ? 1 : 2];
     const auto width = dims[nhwc ? 2 : 3];
+    if (width == 0 || height == 0) {
+        std::cerr << cmd_prefix << ": model input dimensions must be positive\n";
+        return false;
+    }
+    model_width = static_cast<std::uint32_t>(width);
+    model_height = static_cast<std::uint32_t>(height);
+    return true;
+}
+
+// [改动] 复用 ExtractImageInputShape 提取模型尺寸，再校验原图宽高是否严格一致
+bool CheckImageShape(
+    const TensorDesc& input,
+    const RgbImage& image,
+    const char* cmd_prefix
+) {
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    if (!ExtractImageInputShape(input, width, height, cmd_prefix)) {
+        return false;
+    }
     if (image.width != width || image.height != height) {
         std::cerr << cmd_prefix << ": JPEG is " << image.width << 'x' << image.height
                   << ", model expects " << width << 'x' << height

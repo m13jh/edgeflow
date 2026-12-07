@@ -41,6 +41,9 @@ add_library(edgeflow_core STATIC
     src/core/process_probe.cpp
     src/telemetry/benchmark.cpp
     src/postprocess/detection.cpp
+    src/preprocess/frame.cpp
+    src/preprocess/preprocessor.cpp
+    src/preprocess/cpu/cpu_preprocessor.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -175,6 +178,19 @@ target_link_libraries(edgeflow_unit_tests
 add_test(
     NAME edgeflow_unit_tests
     COMMAND edgeflow_unit_tests
+)
+
+add_executable(edgeflow_preprocess_tests
+    tests/unit/test_preprocess.cpp
+)
+
+target_link_libraries(edgeflow_preprocess_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_preprocess_tests
+    COMMAND edgeflow_preprocess_tests
 )
 
 add_test(

@@ -16,6 +16,7 @@
 #include "edgeflow/core/latency_stats.h"
 #include "edgeflow/postprocess/classification.h"
 #include "edgeflow/postprocess/detection.h"
+#include "edgeflow/preprocess/cpu_preprocessor.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -36,9 +37,14 @@ struct InferOptions {
     std::size_t topk = 5;
     std::string expected_sha256;
     std::string task = "auto";
+    std::string resize = "auto";
     float conf_thres = 0.25f; // 置信度阈值
     float iou_thres = 0.45f;
 };
+
+bool IsValidResizeMode(std::string_view mode) noexcept {
+    return mode == "auto" || mode == "stretch" || mode == "letterbox";
+}
 
 bool IsValidInferTask(std::string_view task) noexcept {
     return task == "auto" || task == "classify" || task == "detect";
@@ -57,7 +63,7 @@ enum class ResolvedInferTask {
  */
 ResolvedInferTask ResolveInferTask(
     std::string_view requested_task,
-    const std::vector<Tensor>& output_tensors
+    const std::vector<TensorDesc>& output_descs
 ) noexcept {
     if (requested_task == "detect") {
         return ResolvedInferTask::Detect;
@@ -66,14 +72,32 @@ ResolvedInferTask ResolveInferTask(
         return ResolvedInferTask::Classify;
     }
     // requested_task == "auto"
-    if (output_tensors.size() == 6 || output_tensors.size() == 9 ||
-        (output_tensors.size() == 1 && output_tensors[0].Desc().dims.size() == 3)) {
+    if (output_descs.size() == 6 || output_descs.size() == 9 ||
+        (output_descs.size() == 1 && output_descs[0].dims.size() == 3)) {
         return ResolvedInferTask::Detect;
     }
-    if (output_tensors.size() == 1 && output_tensors[0].Desc().dims.size() == 2) {
+    if (output_descs.size() == 1 && output_descs[0].dims.size() == 2) {
         return ResolvedInferTask::Classify;
     }
     return ResolvedInferTask::Summary;
+}
+
+ResizeMode ResolveResizeMode(std::string_view resize_opt, ResolvedInferTask task) noexcept {
+    if (resize_opt != "auto") {
+        if (resize_opt == "letterbox") {
+            return ResizeMode::Letterbox;
+        }
+        if (resize_opt == "stretch") {
+            return ResizeMode::Stretch;
+        }
+        return ResizeMode::Stretch; // 默认 Stretch
+    }
+    // 针对不同任务自动选择
+    if (task == ResolvedInferTask::Classify) {
+        return ResizeMode::Stretch; // 分类对齐非固定尺寸常用 Stretch
+    }
+    // 检测任务默认 Letterbox 以保持长宽比
+    return ResizeMode::Letterbox;
 }
 
 /**
@@ -185,29 +209,64 @@ int InferImage(const InferOptions& options) {
         std::cerr << "edgeflow infer: expected 1 input tensor, got " << input_descs.size() << '\n';
         return kExitHealthFailed;
     }
-    if (!CheckImageShape(input_descs.front(), image)) {
+    // 改用 ExtractImageInputShape 提取模型期望宽高, 不再要求原图尺寸等于模型尺寸
+    std::uint32_t model_width = 0;
+    std::uint32_t model_height = 0;
+    if (!ExtractImageInputShape(input_descs.front(), model_width, model_height)) {
         return kExitHealthFailed;
     }
+    // 根据 OutputDescs() 判定本次任务类型（Classify / Detect / Summary）
+    const ResolvedInferTask resolved_task = ResolveInferTask(options.task, backend.OutputDescs());
     // 5. 准备计时样本和输出容器
-    // 在计时循环外将 JPEG 字节封装为通用 Tensor，并改用 Tensor 列表作为输入/输出容器
-    // JPEG 解码结果实际为紧凑 NHWC UInt8, 不使用模型原生量化类型
+    // 使用 Frame::FromHostView 零拷贝包装 RgbImage, 并通过 CpuPreprocessor::Run 执行预处理
     std::vector<Tensor> inputs;
     std::vector<Tensor> output_tensors;
     std::vector<double> samples_ms;
+    LetterboxInfo letterbox_info;
     try {
-        // 构造 NHWC UInt8 输入描述, 并通过 Tensor::FromBytes 拷贝图像像素
-        TensorDesc input_desc{
-            input_descs.front().name,
-            { 1, static_cast<std::uint32_t>(image.height), static_cast<std::uint32_t>(image.width), 3 },
-            DataType::UInt8,
-            TensorFormat::NHWC
-        };
-        inputs.emplace_back();
-        status = Tensor::FromBytes(input_desc, image.data.data(), image.data.size(), inputs.back());
+        const FrameDesc src_desc{ image.width, image.height, PixelFormat::RGB888, 0, 0 };
+        Frame src_frame;
+        status = Frame::FromHostView(
+            src_desc,
+            image.data.data(),
+            image.data.size(),
+            src_frame
+        );
         if (!status.ok()) {
-            std::cerr << "edgeflow infer: creating input tensor: " << status.message() << '\n';
+            std::cerr << "edgeflow infer: wrapping input frame: " << status.message() << '\n';
             return kExitHealthFailed;
         }
+
+        PreprocessConfig prep_cfg;
+        prep_cfg.dst_width = model_width;
+        prep_cfg.dst_height = model_height;
+        prep_cfg.dst_format = PixelFormat::RGB888;
+        prep_cfg.dst_layout = TensorFormat::NHWC;
+        prep_cfg.output_name = input_descs.front().name;
+        prep_cfg.resize_mode = ResolveResizeMode(options.resize, resolved_task);
+        prep_cfg.pad_value = { 114, 114, 114 }; // Letterbox 默认灰边 114
+
+        inputs.emplace_back();
+        CpuPreprocessor preprocessor;
+        const auto prep_start = std::chrono::steady_clock::now();
+        status = preprocessor.Run(src_frame, prep_cfg, inputs.back(), &letterbox_info);
+        const auto prep_ms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - prep_start
+        )
+                                 .count();
+        if (!status.ok()) {
+            std::cerr << "edgeflow infer: preprocessing failed: " << status.message() << '\n';
+            return kExitHealthFailed;
+        }
+        // [改动] 打印预处理耗时与缩放信息
+        const auto old_flags = std::cout.flags();
+        const auto old_precision = std::cout.precision();
+        std::cout << "Preprocess: " << std::fixed << std::setprecision(2) << prep_ms << " ms (cpu, "
+                  << ResizeModeName(prep_cfg.resize_mode) << ' '
+                  << image.width << 'x' << image.height << " -> "
+                  << model_width << 'x' << model_height << ")\n";
+        std::cout.flags(old_flags);
+        std::cout.precision(old_precision);
         samples_ms.reserve(options.runs);
     } catch (const std::length_error&) {
         std::cerr << "edgeflow infer: invalid input or latency allocation size\n";
@@ -255,7 +314,6 @@ int InferImage(const InferOptions& options) {
         }
     }
     // 根据 --task 与输出张量布局路由到 classify / detect / summary
-    const ResolvedInferTask resolved_task = ResolveInferTask(options.task, output_tensors);
     std::vector<ClassPrediction> predictions;
     std::vector<Detection> detections;
     // 单输出分支: 从 Tensor 拷贝出 std::vector<float>
@@ -287,14 +345,21 @@ int InferImage(const InferOptions& options) {
         }
     } else if (resolved_task == ResolvedInferTask::Detect) {
         DetectionConfig det_config;
-        det_config.input_width = static_cast<std::uint32_t>(image.width);
-        det_config.input_height = static_cast<std::uint32_t>(image.height);
+        det_config.input_width = model_width;
+        det_config.input_height = model_height;
         det_config.conf_threshold = options.conf_thres;
         det_config.nms_iou_threshold = options.iou_thres;
         try {
             status = DecodeYoloV8(output_tensors, det_config, detections);
             if (!status.ok()) {
                 std::cerr << "edgeflow infer: detection postprocess failed: "
+                          << status.message() << '\n';
+                return kExitHealthFailed;
+            }
+            // 反算原图坐标
+            status = MapDetectionsToOriginal(letterbox_info, detections);
+            if (!status.ok()) {
+                std::cerr << "edgeflow infer: mapping detection boxes failed: "
                           << status.message() << '\n';
                 return kExitHealthFailed;
             }
@@ -371,6 +436,7 @@ int RunInferCommand(int argc, char* argv[]) {
     std::optional<std::size_t> runs;
     std::optional<std::size_t> topk;
     std::optional<std::string> task;
+    std::optional<std::string> resize;
     std::optional<float> conf_thres;
     std::optional<float> iou_thres;
     for (int i = 2; i < argc; ++i) {
@@ -426,6 +492,16 @@ int RunInferCommand(int argc, char* argv[]) {
                 return kExitUsage;
             }
             task = argv[++i];
+        } else if (flag == "--resize") {
+            if (resize.has_value()) {
+                std::cerr << "edgeflow infer: duplicate option: --resize\n";
+                return kExitUsage;
+            }
+            if (i + 1 == argc || !IsValidResizeMode(argv[i + 1])) {
+                std::cerr << "edgeflow infer: --resize must be one of: auto, stretch, letterbox\n";
+                return kExitUsage;
+            }
+            resize = argv[++i];
         } else if (flag == "--conf-thres") {
             if (conf_thres.has_value()) {
                 std::cerr << "edgeflow infer: duplicate option: --conf-thres\n";
@@ -469,6 +545,7 @@ int RunInferCommand(int argc, char* argv[]) {
     options.runs = runs.value_or(options.runs);
     options.topk = topk.value_or(options.topk);
     options.task = task.value_or(options.task);
+    options.resize = resize.value_or(options.resize);
     options.conf_thres = conf_thres.value_or(options.conf_thres);
     options.iou_thres = iou_thres.value_or(options.iou_thres);
 #if EDGEFLOW_WITH_RKNN

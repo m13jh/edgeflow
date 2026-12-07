@@ -3,6 +3,7 @@
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/image_io.h"
 #include <cstddef>
+#include <cstdint>
 #include <iosfwd>
 #include <string_view>
 
@@ -28,6 +29,14 @@ void PrintVersion();
 bool CheckImageShape(
     const TensorDesc& input,
     const RgbImage& image,
+    const char* cmd_prefix = "edgeflow infer"
+);
+
+// 仅校验模型单输入张量是否为 batch=1, 3 通道 (NHWC/NCHW) 并提取期望宽高, 不再要求原图尺寸匹配
+bool ExtractImageInputShape(
+    const TensorDesc& input,
+    std::uint32_t& model_width,
+    std::uint32_t& model_height,
     const char* cmd_prefix = "edgeflow infer"
 );
 
