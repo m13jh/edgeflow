@@ -12,7 +12,8 @@ option(EDGEFLOW_WITH_RKNN "Enable RKNN backend" ON)
 option(EDGEFLOW_WITH_RGA "Enable RGA preprocessing" ON)
 
 # 3. 查找公共依赖
-find_package(JPEG REQUIRED)
+find_package(JPEG REQUIRED) # 图像库
+find_package(Threads REQUIRED) # 线程库
 
 # 4. 获取当前 Git Commit
 execute_process(
@@ -44,6 +45,8 @@ add_library(edgeflow_core STATIC
     src/preprocess/frame.cpp
     src/preprocess/preprocessor.cpp
     src/preprocess/cpu/cpu_preprocessor.cpp
+    src/core/dma_buf.cpp
+    src/core/buffer_pool.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -55,6 +58,8 @@ target_include_directories(edgeflow_core
 target_link_libraries(edgeflow_core
     PRIVATE
         JPEG::JPEG
+    PUBLIC
+        Threads::Threads
 )
 
 # 6. 编译宏
@@ -191,6 +196,32 @@ target_link_libraries(edgeflow_preprocess_tests
 add_test(
     NAME edgeflow_preprocess_tests
     COMMAND edgeflow_preprocess_tests
+)
+
+add_executable(edgeflow_buffer_pool_tests
+    tests/unit/test_buffer_pool.cpp
+)
+
+target_link_libraries(edgeflow_buffer_pool_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_buffer_pool_tests
+    COMMAND edgeflow_buffer_pool_tests
+)
+
+add_executable(edgeflow_dma_buf_tests
+    tests/hardware/test_dma_buf.cpp
+)
+
+target_link_libraries(edgeflow_dma_buf_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_dma_buf_tests
+    COMMAND edgeflow_dma_buf_tests
 )
 
 add_test(
