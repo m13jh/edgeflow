@@ -2,6 +2,12 @@
 
 #include "cli_common.h"
 #include "edgeflow/core/system_probe.h"
+#include "edgeflow/preprocess/preprocessor.h"
+
+#if EDGEFLOW_WITH_RGA
+#include "edgeflow/preprocess/rga_preprocessor.h"
+#endif
+
 #include <cstddef>
 #include <iostream>
 #include <optional>
@@ -38,6 +44,7 @@ struct InferOptions {
     std::string expected_sha256;
     std::string task = "auto";
     std::string resize = "auto";
+    std::string preprocess = "auto";
     float conf_thres = 0.25f; // 置信度阈值
     float iou_thres = 0.45f;
 };
@@ -218,7 +225,7 @@ int InferImage(const InferOptions& options) {
     // 根据 OutputDescs() 判定本次任务类型（Classify / Detect / Summary）
     const ResolvedInferTask resolved_task = ResolveInferTask(options.task, backend.OutputDescs());
     // 5. 准备计时样本和输出容器
-    // 使用 Frame::FromHostView 零拷贝包装 RgbImage, 并通过 CpuPreprocessor::Run 执行预处理
+    // 以原图构造 Frame, 两种后端共用模型尺寸和坐标反算
     std::vector<Tensor> inputs;
     std::vector<Tensor> output_tensors;
     std::vector<double> samples_ms;
@@ -247,9 +254,18 @@ int InferImage(const InferOptions& options) {
         prep_cfg.pad_value = { 114, 114, 114 }; // Letterbox 默认灰边 114
 
         inputs.emplace_back();
-        CpuPreprocessor preprocessor;
+        // 显式 rga 禁用回退, auto 交给 RGA 做约束检查和异常回退
+        CpuPreprocessor cpu;
+        IPreprocessor* preprocessor = &cpu;
+#if EDGEFLOW_WITH_RGA
+        // 指定 auto, 在 rga 失败时可退回 cpu
+        RgaPreprocessor rga({ options.preprocess == "auto" });
+        if (options.preprocess != "cpu") {
+            preprocessor = &rga;
+        }
+#endif
         const auto prep_start = std::chrono::steady_clock::now();
-        status = preprocessor.Run(src_frame, prep_cfg, inputs.back(), &letterbox_info);
+        status = preprocessor->Run(src_frame, prep_cfg, inputs.back(), &letterbox_info);
         const auto prep_ms = std::chrono::duration<double, std::milli>(
                                  std::chrono::steady_clock::now() - prep_start
         )
@@ -258,10 +274,19 @@ int InferImage(const InferOptions& options) {
             std::cerr << "edgeflow infer: preprocessing failed: " << status.message() << '\n';
             return kExitHealthFailed;
         }
-        // [改动] 打印预处理耗时与缩放信息
+        const char* path = "cpu";
+#if EDGEFLOW_WITH_RGA
+        const auto stats = rga.Stats();
+        if (stats.cpu_fallbacks) {
+            path = "cpu [rga fallback]";
+        } else if (stats.rga_runs) {
+            path = "rga";
+        }
+#endif
+        // 打印预处理耗时与缩放信息
         const auto old_flags = std::cout.flags();
         const auto old_precision = std::cout.precision();
-        std::cout << "Preprocess: " << std::fixed << std::setprecision(2) << prep_ms << " ms (cpu, "
+        std::cout << "Preprocess: " << std::fixed << std::setprecision(2) << prep_ms << " ms (" << path << ", "
                   << ResizeModeName(prep_cfg.resize_mode) << ' '
                   << image.width << 'x' << image.height << " -> "
                   << model_width << 'x' << model_height << ")\n";
@@ -437,6 +462,7 @@ int RunInferCommand(int argc, char* argv[]) {
     std::optional<std::size_t> topk;
     std::optional<std::string> task;
     std::optional<std::string> resize;
+    std::optional<std::string> preprocess;
     std::optional<float> conf_thres;
     std::optional<float> iou_thres;
     for (int i = 2; i < argc; ++i) {
@@ -492,6 +518,16 @@ int RunInferCommand(int argc, char* argv[]) {
                 return kExitUsage;
             }
             task = argv[++i];
+        } else if (flag == "--preprocess") {
+            if (preprocess || i + 1 == argc) {
+                std::cerr << "edgeflow infer: duplicate or missing --preprocess value\n";
+                return kExitUsage;
+            }
+            preprocess = argv[++i];
+            if (*preprocess != "auto" && *preprocess != "rga" && *preprocess != "cpu") {
+                std::cerr << "edgeflow infer: --preprocess must be auto, rga or cpu\n";
+                return kExitUsage;
+            }
         } else if (flag == "--resize") {
             if (resize.has_value()) {
                 std::cerr << "edgeflow infer: duplicate option: --resize\n";
@@ -546,8 +582,15 @@ int RunInferCommand(int argc, char* argv[]) {
     options.topk = topk.value_or(options.topk);
     options.task = task.value_or(options.task);
     options.resize = resize.value_or(options.resize);
+    options.preprocess = preprocess.value_or(options.preprocess);
     options.conf_thres = conf_thres.value_or(options.conf_thres);
     options.iou_thres = iou_thres.value_or(options.iou_thres);
+#if !EDGEFLOW_WITH_RGA
+    if (options.preprocess == "rga") {
+        std::cerr << "edgeflow infer: RGA preprocess backend is disabled (EDGEFLOW_WITH_RGA=OFF)\n";
+        return kExitHealthFailed;
+    }
+#endif
 #if EDGEFLOW_WITH_RKNN
     if (options.model_path.empty()) {
         options.model_path = SystemProbe::kDefaultModelPath;

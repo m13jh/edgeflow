@@ -290,6 +290,10 @@ def run_edgeflow_infer(args: argparse.Namespace) -> str:
         "--task",
         "detect",
     ]
+    if args.preprocess is not None:
+        cmd.extend(["--preprocess", args.preprocess])
+    if args.resize is not None:
+        cmd.extend(["--resize", args.resize])
     if args.conf_thres is not None:
         cmd.extend(["--conf-thres", str(args.conf_thres)])
     if args.iou_thres is not None:
@@ -319,6 +323,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--edgeflow",
         default=str(default_bin),
         help=f"Path to edgeflow CLI binary (default: {default_bin})",
+    )
+    parser.add_argument(
+        "--preprocess",
+        choices=("auto", "rga", "cpu"),
+        help="Optional --preprocess backend passed to edgeflow infer",
+    )
+    parser.add_argument(
+        "--resize",
+        choices=("auto", "stretch", "letterbox"),
+        help="Optional --resize mode passed to edgeflow infer",
     )
     parser.add_argument("--conf-thres", type=float, help="Optional --conf-thres passed to edgeflow infer")
     parser.add_argument("--iou-thres", type=float, help="Optional --iou-thres passed to edgeflow infer")

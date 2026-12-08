@@ -33,8 +33,7 @@ public:
     ) override;
 
     // 分别统计 RGA 成功次数和转交 CPU 的次数
-    RgaPreprocessorStats
-    Stats() const noexcept {
+    RgaPreprocessorStats Stats() const noexcept {
         return { rga_runs_.load(std::memory_order_relaxed), cpu_fallbacks_.load(std::memory_order_relaxed) };
     }
 

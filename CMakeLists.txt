@@ -41,6 +41,7 @@ add_library(edgeflow_core STATIC
     src/core/sha256.cpp
     src/core/process_probe.cpp
     src/telemetry/benchmark.cpp
+    src/telemetry/preprocess_benchmark.cpp
     src/postprocess/detection.cpp
     src/preprocess/frame.cpp
     src/preprocess/preprocessor.cpp
@@ -161,6 +162,7 @@ add_executable(edgeflow
     apps/cmd_doctor.cpp
     apps/cmd_infer.cpp
     apps/cmd_bench.cpp
+    apps/cmd_bench_preprocess.cpp
 )
 
 target_link_libraries(edgeflow

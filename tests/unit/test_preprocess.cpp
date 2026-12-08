@@ -1,3 +1,4 @@
+#include "edgeflow/metrics/preprocess_benchmark.h"
 #include "edgeflow/preprocess/cpu_preprocessor.h"
 #include "edgeflow/preprocess/frame.h"
 #include "edgeflow/preprocess/preprocessor.h"
@@ -12,6 +13,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -639,6 +641,233 @@ void TestCpuPreprocessorEndToEnd() {
     }
 }
 
+/**
+ * 5. 测试预处理压测引擎: ComputePixelError / RunSinglePreprocessBenchmark /
+ *    ComputePreprocessComparison / PreprocessBenchmarkReport::to_json
+ */
+void TestPreprocessBenchmarkEngine() {
+    using namespace edgeflow;
+
+    // 5.1 ComputePixelError: 精准校验完全一致、内容区单点偏差、双边灰边污染、NCHW 布局与非法输入
+    {
+        Frame src;
+        CHECK(Frame::AllocateHost({ 32, 16, PixelFormat::RGB888, 0, 0 }, src).ok());
+        for (std::size_t i = 0; i < 32U * 16U; ++i) {
+            src.MutableData()[i * 3 + 0] = static_cast<std::uint8_t>((i * 7) & 0xff);
+            src.MutableData()[i * 3 + 1] = static_cast<std::uint8_t>((i * 13) & 0xff);
+            src.MutableData()[i * 3 + 2] = static_cast<std::uint8_t>((i * 19) & 0xff);
+        }
+
+        CpuPreprocessor cpu;
+        for (TensorFormat layout : { TensorFormat::NHWC, TensorFormat::NCHW }) {
+            PreprocessConfig cfg;
+            cfg.dst_width = 16;
+            cfg.dst_height = 16;
+            cfg.dst_format = PixelFormat::RGB888;
+            cfg.dst_layout = layout;
+            cfg.resize_mode = ResizeMode::Letterbox;
+            cfg.pad_value = { 10, 114, 220 };
+
+            Tensor ref_dst;
+            Tensor act_dst;
+            LetterboxInfo ref_info{};
+            LetterboxInfo act_info{};
+            CHECK(cpu.Run(src, cfg, ref_dst, &ref_info).ok());
+            CHECK(cpu.Run(src, cfg, act_dst, &act_info).ok());
+            CHECK(ref_info.pad_top == 4 && ref_info.resized_height == 8);
+
+            PixelErrorMetrics err;
+            CHECK(ComputePixelError(act_dst, ref_dst, act_info, ref_info, cfg.pad_value, err).ok());
+            CHECK(err.letterbox_match);
+            CHECK(err.compared_bytes == 16U * 16U * 3U);
+            CHECK(Near(static_cast<float>(err.mae), 0.0f));
+            CHECK(err.max_diff == 0);
+            CHECK(err.border_max_diff == 0);
+
+            // 内容区 (x=8, y=8) 通道 1 扰动 +12, 边框仍为 0
+            std::uint8_t* act_bytes = act_dst.MutableData<std::uint8_t>();
+            const std::size_t plane = 16U * 16U;
+            const std::size_t active_idx = (layout == TensorFormat::NHWC) ? ((8U * 16U + 8U) * 3U + 1U) : (plane + 8U * 16U + 8U);
+            act_bytes[active_idx] = static_cast<std::uint8_t>(
+                act_bytes[active_idx] <= 243 ? act_bytes[active_idx] + 12 : act_bytes[active_idx] - 12
+            );
+            CHECK(ComputePixelError(act_dst, ref_dst, act_info, ref_info, cfg.pad_value, err).ok());
+            CHECK(err.max_diff == 12);
+            CHECK(err.border_max_diff == 0);
+            CHECK(std::fabs(err.mae - (12.0 / static_cast<double>(err.compared_bytes))) < 1e-9);
+
+            // 同时把两边顶部边框像素 (0, 0) 通道 0 改为错误值, 验证即使 actual==reference 也能抓出 border_max_diff
+            const std::size_t border_idx = 0;
+            act_bytes[border_idx] = 25;
+            ref_dst.MutableData<std::uint8_t>()[border_idx] = 25;
+            CHECK(ComputePixelError(act_dst, ref_dst, act_info, ref_info, cfg.pad_value, err).ok());
+            CHECK(err.border_max_diff == 15);
+
+            // 几何信息不一致时 letterbox_match 必须为 false
+            LetterboxInfo mismatched_info = act_info;
+            mismatched_info.pad_top = 3;
+            mismatched_info.resized_height = 9;
+            CHECK(ComputePixelError(act_dst, ref_dst, mismatched_info, ref_info, cfg.pad_value, err).ok());
+            CHECK(!err.letterbox_match);
+        }
+
+        // 非法张量拦截: 类型不是 UInt8 或尺寸不匹配
+        Tensor f32_tensor;
+        CHECK(Tensor::Allocate(TensorDesc{ "f", { 1, 16, 16, 3 }, DataType::Float32, TensorFormat::NHWC }, f32_tensor).ok());
+        LetterboxInfo info{};
+        PreprocessConfig cfg;
+        cfg.dst_width = 16;
+        cfg.dst_height = 16;
+        CHECK(ComputeLetterboxInfo(32, 16, cfg, info).ok());
+        PixelErrorMetrics err;
+        CHECK(ComputePixelError(f32_tensor, f32_tensor, info, info, cfg.pad_value, err).code() == ErrorCode::InvalidArgument);
+    }
+
+    // 5.2 RunSinglePreprocessBenchmark: 计数、Tensor 原地复用、FD 零泄漏与中途失败传播
+    {
+        class CountingPreprocessor final : public IPreprocessor {
+        public:
+            explicit CountingPreprocessor(std::size_t fail_on_call = 0)
+                : fail_on_call_(fail_on_call) {}
+
+            const char* Name() const noexcept override {
+                return "mock_cpu";
+            }
+
+            Status Run(const Frame& src, const PreprocessConfig& config, Tensor& dst, LetterboxInfo* out_info) override {
+                ++calls_;
+                if (fail_on_call_ != 0 && calls_ == fail_on_call_) {
+                    return Status::RuntimeError("injected preprocess failure");
+                }
+                Status st = cpu_.Run(src, config, dst, out_info);
+                if (st.ok()) {
+                    const void* ptr = dst.RawData();
+                    if (first_ptr_ == nullptr) {
+                        first_ptr_ = ptr;
+                    } else if (ptr != first_ptr_) {
+                        pointer_changed_ = true;
+                    }
+                }
+                return st;
+            }
+
+            std::size_t calls() const noexcept { return calls_; }
+            bool pointer_changed() const noexcept { return pointer_changed_; }
+
+        private:
+            CpuPreprocessor cpu_;
+            std::size_t fail_on_call_ = 0;
+            std::size_t calls_ = 0;
+            const void* first_ptr_ = nullptr;
+            bool pointer_changed_ = false;
+        };
+
+        Frame src;
+        CHECK(Frame::AllocateHost({ 64, 48, PixelFormat::RGB888, 0, 0 }, src).ok());
+        PreprocessConfig cfg;
+        cfg.dst_width = 32;
+        cfg.dst_height = 32;
+        cfg.resize_mode = ResizeMode::Letterbox;
+
+        CountingPreprocessor counter;
+        PreprocessBackendResult res;
+        Tensor last_dst;
+        LetterboxInfo info{};
+
+        // timed_runs == 0 必须拦截
+        CHECK(RunSinglePreprocessBenchmark(counter, src, cfg, 2, 0, res).code() == ErrorCode::InvalidArgument);
+        CHECK(counter.calls() == 0);
+
+        // 正常预热 2 + 正式 6 轮
+        CHECK(RunSinglePreprocessBenchmark(counter, src, cfg, 2, 6, res, &last_dst, &info).ok());
+        CHECK(counter.calls() == 8);
+        CHECK(!counter.pointer_changed());
+        CHECK(res.name == "mock_cpu");
+        CHECK(res.latency.count == 6);
+        CHECK(res.total_wall_ms > 0.0);
+        CHECK(res.wall_throughput_fps > 0.0);
+        CHECK(res.process_delta.open_fds_delta == 0);
+        CHECK(last_dst.Validate().ok() && last_dst.SizeBytes() == 32U * 32U * 3U);
+        CHECK(info.src_width == 64 && info.dst_width == 32);
+
+        // 正式阶段中途报错必须向上传播且不污染原结果
+        CountingPreprocessor failing(/*fail_on_call=*/4);
+        PreprocessBackendResult untouched = res;
+        CHECK(RunSinglePreprocessBenchmark(failing, src, cfg, 2, 5, untouched).code() == ErrorCode::RuntimeError);
+        CHECK(failing.calls() == 4);
+        CHECK(untouched.latency.count == 6);
+    }
+
+    // 5.3 ComputePreprocessComparison 与 PreprocessBenchmarkReport::to_json()
+    {
+        PreprocessBackendResult cpu_res;
+        cpu_res.name = "cpu";
+        cpu_res.total_wall_ms = 100.0;
+        cpu_res.wall_throughput_fps = 100.0;
+        cpu_res.latency.mean_ms = 10.0;
+        cpu_res.latency.p50_ms = 9.0;
+        cpu_res.process_delta.cpu_usage_pct = 98.5;
+
+        PreprocessBackendResult rga_res;
+        rga_res.name = "rga";
+        rga_res.total_wall_ms = 10.0;
+        rga_res.wall_throughput_fps = 1000.0;
+        rga_res.latency.mean_ms = 1.0;
+        rga_res.latency.p50_ms = 0.9;
+        rga_res.process_delta.cpu_usage_pct = 12.5;
+        rga_res.rga_runs = 200;
+        rga_res.cpu_fallbacks = 0;
+
+        PixelErrorMetrics err;
+        err.mae = 0.42;
+        err.max_diff = 2;
+        err.border_max_diff = 0;
+        err.compared_bytes = 1228800;
+        err.letterbox_match = true;
+
+        const PreprocessComparison cmp = ComputePreprocessComparison(cpu_res, rga_res, err);
+        CHECK(Near(static_cast<float>(cmp.speedup_mean), 10.0f));
+        CHECK(Near(static_cast<float>(cmp.speedup_p50), 10.0f));
+        CHECK(Near(static_cast<float>(cmp.speedup_fps), 10.0f));
+        CHECK(Near(static_cast<float>(cmp.cpu_usage_diff_pct), 86.0f));
+        CHECK(cmp.pixel_error.max_diff == 2 && cmp.pixel_error.letterbox_match);
+
+        // 零分母安全保护
+        PreprocessBackendResult zero_rga = rga_res;
+        zero_rga.latency.mean_ms = 0.0;
+        zero_rga.latency.p50_ms = 0.0;
+        PreprocessBackendResult zero_cpu = cpu_res;
+        zero_cpu.wall_throughput_fps = 0.0;
+        const PreprocessComparison zero_cmp = ComputePreprocessComparison(zero_cpu, zero_rga, err);
+        CHECK(zero_cmp.speedup_mean == 0.0 && zero_cmp.speedup_p50 == 0.0 && zero_cmp.speedup_fps == 0.0);
+
+        // 单后端 JSON（仅 CPU）不得输出 "rga" 或 "comparison"
+        PreprocessBenchmarkReport report;
+        report.options.requested_backends = "cpu";
+        report.options.config.pad_value = { 114, 114, 114 };
+        CHECK(ComputeLetterboxInfo(1920, 1080, report.options.config, report.geometry).ok());
+        report.cpu = cpu_res;
+        const std::string cpu_only_json = report.to_json();
+        CHECK(cpu_only_json.find("\"cpu\":") != std::string::npos);
+        CHECK(cpu_only_json.find("\"rga\":") == std::string::npos);
+        CHECK(cpu_only_json.find("\"comparison\":") == std::string::npos);
+        CHECK(cpu_only_json.find("\"pad_value\": [114, 114, 114]") != std::string::npos);
+
+        // 双后端 JSON（CPU + RGA + comparison）
+        report.options.requested_backends = "both";
+        report.rga = rga_res;
+        report.comparison = cmp;
+        const std::string full_json = report.to_json();
+        CHECK(full_json.find("\"cpu\":") != std::string::npos);
+        CHECK(full_json.find("\"rga\":") != std::string::npos);
+        CHECK(full_json.find("\"rga_runs\": 200") != std::string::npos);
+        CHECK(full_json.find("\"cpu_fallbacks\": 0") != std::string::npos);
+        CHECK(full_json.find("\"comparison\":") != std::string::npos);
+        CHECK(full_json.find("\"letterbox_match\": true") != std::string::npos);
+        CHECK(full_json.find("\"telemetry\":") != std::string::npos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -646,6 +875,7 @@ int main() {
     TestFrameLifecycleAndOwnership();
     TestPreprocessConfigLetterboxAndBoxMapping();
     TestCpuPreprocessorEndToEnd();
+    TestPreprocessBenchmarkEngine();
 
     if (g_failures == 0) {
         std::cout << "[PASS] all edgeflow_preprocess_tests passed\n";

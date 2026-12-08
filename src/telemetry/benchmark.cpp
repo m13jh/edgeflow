@@ -4,9 +4,9 @@
 #include "edgeflow/core/process_probe.h"
 #include "edgeflow/core/status.h"
 #include "edgeflow/core/system_probe.h"
+#include "json_report_helpers.h"
 #include <chrono>
 #include <iomanip>
-#include <optional>
 #include <ratio>
 #include <sstream>
 #include <vector>
@@ -18,34 +18,6 @@ using SteadyClock = std::chrono::steady_clock;
 
 double DurationMs(SteadyClock::time_point start, SteadyClock::time_point end) {
     return std::chrono::duration<double, std::milli>{ end - start }.count();
-}
-
-void WriteOptionalNumber(std::ostringstream& out, const std::optional<double>& value) {
-    if (value) {
-        out << *value;
-    } else {
-        out << "null";
-    }
-}
-
-void WriteHardwareSnapshot(std::ostringstream& out, const HardwareSnapshot& snap) {
-    out << "{\"npu_frequency_mhz\": ";
-    WriteOptionalNumber(out, snap.npu_frequency_mhz);
-    out << ", \"npu_temperature_c\": ";
-    WriteOptionalNumber(out, snap.npu_temperature_c);
-    out << ", \"soc_temperature_c\": ";
-    WriteOptionalNumber(out, snap.soc_temperature_c);
-    out << ", \"npu_load_pct\": ";
-    WriteOptionalNumber(out, snap.npu_load_pct);
-    out << "}";
-}
-
-void WriteProcessSample(std::ostringstream& out, const ProcessSample& sample) {
-    out << "{\"vm_rss_kib\": " << sample.vm_rss_kib
-        << ", \"vm_hwm_kib\": " << sample.vm_hwm_kib
-        << ", \"open_fds\": " << sample.open_fds
-        << ", \"cpu_user_ms\": " << sample.cpu_user_ms
-        << ", \"cpu_sys_ms\": " << sample.cpu_sys_ms << "}";
 }
 
 void WriteTensorDescs(std::ostringstream& out, const std::vector<TensorDesc>& descs) {
@@ -167,42 +139,16 @@ std::string BenchmarkReport::to_json() const {
     out << ",\n"
         << "    \"outputs\": ";
     WriteTensorDescs(out, output_descs);
-    out << "\n  },\n"
-        << "  \"throughput\": {\n"
-        << "    \"total_wall_ms\": " << total_wall_ms << ",\n"
-        << "    \"wall_throughput_fps\": " << wall_throughput_fps << "\n"
-        << "  },\n"
-        << "  \"latency\": {\n"
-        << "    \"min_ms\": " << latency.min_ms << ",\n"
-        << "    \"mean_ms\": " << latency.mean_ms << ",\n"
-        << "    \"p50_ms\": " << latency.p50_ms << ",\n"
-        << "    \"p95_ms\": " << latency.p95_ms << ",\n"
-        << "    \"p99_ms\": " << latency.p99_ms << ",\n"
-        << "    \"max_ms\": " << latency.max_ms << ",\n"
-        << "    \"throughput_fps\": " << latency.throughput_fps << "\n"
-        << "  },\n"
-        << "  \"process\": {\n"
-        << "    \"before\": ";
-    WriteProcessSample(out, process_before);
-    out << ",\n    \"after\": ";
-    WriteProcessSample(out, process_after);
-    out << ",\n    \"delta\": {\n"
-        << "      \"vm_rss_delta_kib\": " << process_delta.vm_rss_delta_kib << ",\n"
-        << "      \"peak_vm_hwm_kib\": " << process_delta.peak_vm_hwm_kib << ",\n"
-        << "      \"open_fds_delta\": " << process_delta.open_fds_delta << ",\n"
-        << "      \"cpu_user_ms\": " << process_delta.cpu_user_ms << ",\n"
-        << "      \"cpu_sys_ms\": " << process_delta.cpu_sys_ms << ",\n"
-        << "      \"cpu_total_ms\": " << process_delta.cpu_total_ms << ",\n"
-        << "      \"cpu_usage_pct\": " << process_delta.cpu_usage_pct << "\n"
-        << "    }\n"
-        << "  },\n"
+    out << "\n  },\n  ";
+    edgeflow::report::WriteMeasurements(out, *this);
+    out << ",\n"
         << "  \"telemetry\": {\n"
         << "    \"before\": ";
-    WriteHardwareSnapshot(out, telemetry_before);
+    edgeflow::report::WriteHardwareSnapshot(out, telemetry_before);
     out << ",\n    \"active\": ";
-    WriteHardwareSnapshot(out, telemetry_active);
+    edgeflow::report::WriteHardwareSnapshot(out, telemetry_active);
     out << ",\n    \"after\": ";
-    WriteHardwareSnapshot(out, telemetry_after);
+    edgeflow::report::WriteHardwareSnapshot(out, telemetry_after);
     out << "\n  }\n"
         << "}\n";
     return out.str();

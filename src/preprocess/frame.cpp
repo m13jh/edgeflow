@@ -397,6 +397,9 @@ Status Frame::FromExternalHost(
     return Status::Ok();
 }
 
+/**
+ * DmaBuf 内存包装为 Frame
+ */
 Status Frame::FromExternalDmaBuf(
     FrameDesc desc,
     int fd,
