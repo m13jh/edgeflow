@@ -74,6 +74,8 @@ Status MapDetectionsToOriginal(
     std::vector<Detection>& detections
 );
 
+bool CanReuseOutput(const Tensor& dst, const TensorDesc& expected) noexcept;
+
 /**
  * 通用图像预处理器抽象接口 (CPU / RGA / CUDA 等实现共享同一契约)
  */

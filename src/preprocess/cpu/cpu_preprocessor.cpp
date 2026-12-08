@@ -25,21 +25,6 @@ struct BilinearTap {
 };
 
 /**
- * 判断输出 Tensor 是否可以复用
- */
-bool CanReuseOutput(const Tensor& dst, const TensorDesc& expected) noexcept {
-    if (!dst.Validate().ok() || dst.GetMemoryType() != MemoryType::Host) {
-        return false;
-    }
-    const TensorDesc& actual = dst.Desc();
-    return actual.name == expected.name &&
-           actual.dims == expected.dims &&
-           actual.dtype == expected.dtype &&
-           actual.fmt == expected.fmt &&
-           dst.SizeBytes() == expected.ByteSize();
-}
-
-/**
  * 像素中心对齐坐标映射: src = (dst + 0.5) * (src_len / dst_len) - 0.5
  * src_coord = (3 + 0.5) * 0.5 - 0.5 = 1.25,
  * w1 = 0.25 * 2048 = 512, 占 25%, i1 = 2
@@ -406,10 +391,8 @@ Status CpuPreprocessor::Run(
         return status;
     }
     const bool fast_copy =
-        info.pad_left == 0 &&
-        info.pad_top == 0 &&
-        info.resized_width == src.Width() &&
-        info.resized_height == src.Height() &&
+        config.dst_width == src.Width() &&
+        config.dst_height == src.Height() &&
         src.Format() == config.dst_format &&
         config.dst_layout == TensorFormat::NHWC;
     try {

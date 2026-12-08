@@ -241,7 +241,7 @@ int InferImage(const InferOptions& options) {
         prep_cfg.dst_width = model_width;
         prep_cfg.dst_height = model_height;
         prep_cfg.dst_format = PixelFormat::RGB888;
-        prep_cfg.dst_layout = TensorFormat::NHWC;
+        prep_cfg.dst_layout = input_descs.front().fmt;
         prep_cfg.output_name = input_descs.front().name;
         prep_cfg.resize_mode = ResolveResizeMode(options.resize, resolved_task);
         prep_cfg.pad_value = { 114, 114, 114 }; // Letterbox 默认灰边 114

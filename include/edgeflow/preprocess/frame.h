@@ -118,6 +118,16 @@ public:
         Frame& out,
         std::uint64_t timestamp_ns = 0
     );
+
+    static Status FromExternalDmaBuf(
+        FrameDesc desc,
+        int fd,
+        std::size_t byte_size,
+        std::shared_ptr<void> owner,
+        Frame& out,
+        std::uint64_t timestamp_ns = 0
+    );
+
     const FrameDesc& Desc() const noexcept {
         return desc_;
     }
@@ -154,9 +164,7 @@ public:
         return dma_fd_;
     }
 
-    std::size_t SizeBytes() const noexcept {
-        return const_data_ != nullptr ? byte_size_ : 0;
-    }
+    std::size_t SizeBytes() const noexcept;
 
     bool IsOwned() const noexcept {
         return owner_ != nullptr;
@@ -183,6 +191,7 @@ public:
 private:
     static Status NormalizeDesc(FrameDesc& desc, std::size_t& required_bytes);
     bool HasValidHostStorage() const noexcept;
+    bool HasValidDmaStorage() const noexcept;
 
     FrameDesc desc_;
     MemoryType memory_type_ = MemoryType::Host;

@@ -232,6 +232,67 @@ void TestFrameLifecycleAndOwnership() {
         CHECK(pool_returned_count == 0);
     }
     CHECK(pool_returned_count == 1);
+
+    // FromExternalDmaBuf 封装、参数校验、所有权托管与移动语义 (离线不依赖真实设备节点)
+    int dma_owner_released = 0;
+    {
+        std::shared_ptr<void> dma_owner(
+            reinterpret_cast<void*>(0x1),
+            [&dma_owner_released](void*) noexcept {
+                ++dma_owner_released;
+            }
+        );
+        Frame dma_frame;
+        CHECK(
+            Frame::FromExternalDmaBuf(
+                { 16, 8, PixelFormat::NV12, 0, 0 },
+                42,
+                256,
+                dma_owner,
+                dma_frame,
+                888ULL
+            )
+                .ok()
+        );
+        CHECK(dma_frame.Validate().ok());
+        CHECK(dma_frame.GetMemoryType() == MemoryType::DmaBuf);
+        CHECK(dma_frame.DmaFd() == 42);
+        CHECK(dma_frame.SizeBytes() == 256);
+        CHECK(dma_frame.StrideBytes() == 16);
+        CHECK(dma_frame.TimestampNs() == 888ULL);
+        CHECK(dma_frame.IsOwned());
+        CHECK(!dma_frame.IsWritable());
+        CHECK(dma_frame.Data() == nullptr);
+        CHECK(dma_frame.MutableData() == nullptr);
+        CHECK(dma_frame.UvData() == nullptr);
+        CHECK(dma_frame.MutableUvData() == nullptr);
+
+        // 非法 fd 或字节数不足时保持强异常安全, 不破坏已有对象
+        CHECK(
+            Frame::FromExternalDmaBuf({ 16, 8, PixelFormat::NV12, 0, 0 }, -1, 256, nullptr, dma_frame).code() ==
+            ErrorCode::InvalidArgument
+        );
+        CHECK(
+            Frame::FromExternalDmaBuf({ 16, 8, PixelFormat::NV12, 0, 0 }, 42, 191, nullptr, dma_frame).code() ==
+            ErrorCode::InvalidArgument
+        );
+        CHECK(dma_frame.Validate().ok() && dma_frame.DmaFd() == 42 && dma_frame.SizeBytes() == 256);
+
+        // CpuPreprocessor 直接面对 DmaBuf 帧必须明确返回 Unsupported
+        CpuPreprocessor cpu;
+        PreprocessConfig cfg;
+        cfg.dst_width = 8;
+        cfg.dst_height = 8;
+        Tensor dummy_dst;
+        CHECK(cpu.Run(dma_frame, cfg, dummy_dst).code() == ErrorCode::Unsupported);
+
+        Frame moved_dma(std::move(dma_frame));
+        CHECK(!dma_frame.Validate().ok() && dma_frame.DmaFd() == -1 && dma_frame.SizeBytes() == 0);
+        CHECK(moved_dma.Validate().ok() && moved_dma.DmaFd() == 42 && moved_dma.SizeBytes() == 256);
+        dma_owner.reset();
+        CHECK(dma_owner_released == 0);
+    }
+    CHECK(dma_owner_released == 1);
 }
 
 /**

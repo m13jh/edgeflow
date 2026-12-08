@@ -119,7 +119,42 @@ if (EDGEFLOW_WITH_RKNN)
     message(STATUS "RKNN runtime: ${RKNN_RUNTIME_LIB}")
 endif()
 
-# 9. 命令行程序
+# 9 RGA
+if (EDGEFLOW_WITH_RGA)
+    find_library(RGA_LIB
+        NAMES rga
+        PATHS /usr/lib/aarch64-linux-gnu /usr/lib /lib
+    )
+
+    find_path(RGA_INCLUDE_DIR 
+        NAMES 
+            rga/im2d.h 
+        PATHS 
+            /usr/include
+    )
+
+    if (NOT RGA_LIB OR NOT RGA_INCLUDE_DIR)
+        message(FATAL_ERROR "RGA library or headers not found")
+    endif()
+
+    add_library(edgeflow_rga STATIC
+        src/preprocess/rga/rga_preprocessor.cpp
+    )
+
+    target_include_directories(edgeflow_rga
+        PRIVATE
+            "${RGA_INCLUDE_DIR}"
+    )
+
+    target_link_libraries(edgeflow_rga
+        PUBLIC
+            edgeflow_core
+        PRIVATE
+            ${RGA_LIB}
+    )
+endif()
+
+# 10. 命令行程序
 add_executable(edgeflow
     apps/edgeflow.cpp
     apps/cli_common.cpp
@@ -164,7 +199,14 @@ if (EDGEFLOW_WITH_RKNN)
     endif()
 endif()
 
-# 10. 自动化测试
+# 仅 RGA=ON 时链接 RGA
+if (EDGEFLOW_WITH_RGA)
+    target_link_libraries(edgeflow
+        PRIVATE edgeflow_rga
+    )
+endif()
+
+# 11. 自动化测试
 enable_testing()
 
 add_test(
@@ -260,5 +302,20 @@ if (EDGEFLOW_WITH_RKNN)
     add_test(
         NAME edgeflow_rknn_tests
         COMMAND edgeflow_rknn_tests
+    )
+endif()
+
+if (EDGEFLOW_WITH_RGA)
+    add_executable(edgeflow_rga_tests
+        tests/hardware/test_rga_preprocessor.cpp
+    )
+
+    target_link_libraries(edgeflow_rga_tests
+        PRIVATE edgeflow_rga
+    )
+
+    add_test(
+        NAME edgeflow_rga_tests
+        COMMAND edgeflow_rga_tests
     )
 endif()

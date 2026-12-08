@@ -246,16 +246,33 @@ bool Frame::HasValidHostStorage() const noexcept {
     return required != 0 && byte_size_ >= required;
 }
 
-Status Frame::Validate() const {
-    if (memory_type_ != MemoryType::Host) {
-        return Status::Unsupported("Only Host frame memory is currently supported");
+/**
+ * 判断是否有合法的存储空间
+ */
+bool Frame::HasValidDmaStorage() const noexcept {
+    const std::size_t required = desc_.RequiredByteSize();
+    if (memory_type_ != MemoryType::DmaBuf || required == 0 || byte_size_ < required || dma_fd_ < 0) {
+        return false;
     }
+    return true;
+}
+
+Status Frame::Validate() const {
     Status status = desc_.Validate();
     if (!status.ok()) {
         return status;
     }
-    if (!HasValidHostStorage()) {
-        return Status::InvalidArgument("Frame host storage is null or smaller than required size");
+    if (memory_type_ == MemoryType::DmaBuf) {
+        if (!HasValidDmaStorage()) {
+            return Status::InvalidArgument("Invalid DMA-BUF fd or insufficient byte size");
+        }
+        return Status::Ok();
+    } else if (memory_type_ == MemoryType::Host) {
+        if (!HasValidHostStorage()) {
+            return Status::InvalidArgument("Frame host storage is null or smaller than required size");
+        }
+    } else {
+        return Status::Unsupported("Only Host and DmaBuf frame memory is currently supported");
     }
     return Status::Ok();
 }
@@ -380,6 +397,33 @@ Status Frame::FromExternalHost(
     return Status::Ok();
 }
 
+Status Frame::FromExternalDmaBuf(
+    FrameDesc desc,
+    int fd,
+    std::size_t byte_size,
+    std::shared_ptr<void> owner,
+    Frame& out,
+    std::uint64_t timestamp_ns
+) {
+    std::size_t required_bytes = 0;
+    Status status = NormalizeDesc(desc, required_bytes);
+    if (!status.ok()) {
+        return status;
+    }
+    if (fd < 0 || byte_size < required_bytes) {
+        return Status::InvalidArgument("Invalid DMA-BUF fd or insufficient byte size");
+    }
+    Frame tmp;
+    tmp.desc_ = desc;
+    tmp.memory_type_ = MemoryType::DmaBuf;
+    tmp.timestamp_ns_ = timestamp_ns;
+    tmp.dma_fd_ = fd;
+    tmp.byte_size_ = byte_size;
+    tmp.owner_ = std::move(owner);
+    out = std::move(tmp);
+    return Status::Ok();
+}
+
 /**
  * 获取只读 UV 平面起始地址
  */
@@ -406,6 +450,15 @@ std::uint8_t* Frame::MutableUvData() noexcept {
         return nullptr;
     }
     return static_cast<std::uint8_t*>(mutable_data_) + uv_offset;
+}
+
+std::size_t Frame::SizeBytes() const noexcept {
+    if (memory_type_ == MemoryType::Host) {
+        return const_data_ != nullptr ? byte_size_ : 0;
+    } else if (memory_type_ == MemoryType::DmaBuf) {
+        return dma_fd_ >= 0 ? byte_size_ : 0;
+    }
+    return 0;
 }
 
 } // namespace edgeflow

@@ -206,4 +206,19 @@ Status MapDetectionsToOriginal(
     }
 }
 
+/**
+ * 判断输出 Tensor 是否可以复用
+ */
+bool CanReuseOutput(const Tensor& dst, const TensorDesc& expected) noexcept {
+    if (!dst.Validate().ok() || dst.GetMemoryType() != MemoryType::Host) {
+        return false;
+    }
+    const TensorDesc& actual = dst.Desc();
+    return actual.name == expected.name &&
+           actual.dims == expected.dims &&
+           actual.dtype == expected.dtype &&
+           actual.fmt == expected.fmt &&
+           dst.SizeBytes() == expected.ByteSize();
+}
+
 } // namespace edgeflow
