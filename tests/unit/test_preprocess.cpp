@@ -751,8 +751,12 @@ void TestPreprocessBenchmarkEngine() {
                 return st;
             }
 
-            std::size_t calls() const noexcept { return calls_; }
-            bool pointer_changed() const noexcept { return pointer_changed_; }
+            std::size_t calls() const noexcept {
+                return calls_;
+            }
+            bool pointer_changed() const noexcept {
+                return pointer_changed_;
+            }
 
         private:
             CpuPreprocessor cpu_;
