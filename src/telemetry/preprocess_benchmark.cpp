@@ -126,6 +126,7 @@ Status RunSinglePreprocessBenchmark(
         Tensor dst;
         LetterboxInfo info;
         // 预热
+        (void)Clock::now(); // 消除正式计时窗口内的冷启动 steady_clock 缺页
         for (std::size_t i = 0; i < warmup_runs; ++i) {
             auto st = preprocessor.Run(src, config, dst, &info);
             if (!st.ok()) {

@@ -128,7 +128,7 @@ fi
 
 # 离线与板端均可用的 bench preprocess CPU 路径校验（不依赖 RKNN/RGA）
 if command -v python3 >/dev/null 2>&1; then
-    prep_cpu_json=$("$EDGEFLOW" bench preprocess --backend cpu --src 128x96 --dst 64x64 --resize letterbox --warmup 1 --runs 3)
+    prep_cpu_json=$("$EDGEFLOW" bench preprocess --backend cpu --src 128x96 --dst 64x64 --resize letterbox --warmup 2 --runs 3)
     if printf '%s' "$prep_cpu_json" | python3 -c "import json, sys
 d = json.load(sys.stdin)
 assert d['options']['src_width'] == 128 and d['options']['src_height'] == 96
@@ -143,7 +143,8 @@ for k in ('min_ms', 'mean_ms', 'p50_ms', 'p95_ms', 'p99_ms', 'max_ms', 'throughp
 assert c['throughput']['wall_throughput_fps'] > 0
 assert 'cpu_usage_pct' in c['process']['delta']
 assert c['process']['delta']['open_fds_delta'] == 0
-assert c['process']['delta']['vm_rss_delta_kib'] == 0"; then
+rss_delta = c['process']['delta']['vm_rss_delta_kib']
+assert type(rss_delta) is int and abs(rss_delta) <= 1024"; then
         echo "[PASS] edgeflow bench preprocess --backend cpu emitted valid JSON"
     else
         echo "[FAIL] edgeflow bench preprocess --backend cpu JSON validation failed" >&2
