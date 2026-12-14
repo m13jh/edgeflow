@@ -1,0 +1,11 @@
+{
+"model":"yolo","sha256":"d11a916b23b962c270d0b0fe7d9acd74e9e955dd9c01909e40adf5561f0d9840","sdk":"2.0.0b0 (35a6907d79@2024-03-24T10:31:14)","driver":"0.9.7","source":"nv12","input_path":"dma","output_mode":"float","warmup":20,"runs":1000,"dma_bindings":1,"inputs_set_per_frame":0,"output_bytes":4872000,"rga_runs":1000,"cpu_fallbacks":0,"wall_fps":38.1019285935919,"user_ms_frame":5.999605,"sys_ms_frame":1.700366,"cpu_ms_frame":7.699971,
+"preprocess":{"min_ms": 2.442709, "mean_ms": 2.847791413, "p50_ms": 2.861667, "p95_ms": 3.095167, "p99_ms": 3.1815, "max_ms": 3.601792, "throughput_fps": 351.149313617233},
+"inference":{"min_ms": 18.558958, "mean_ms": 22.331700372, "p50_ms": 22.274167, "p95_ms": 23.168, "p99_ms": 28.463833, "max_ms": 31.570125, "throughput_fps": 44.7793935679804},
+"postprocess":{"min_ms": 0.792167, "mean_ms": 1.063997457, "p50_ms": 1.036291, "p95_ms": 1.318042, "p99_ms": 1.673875, "max_ms": 3.084959, "throughput_fps": 939.851870341453},
+"frame":{"min_ms": 22.605125, "mean_ms": 26.243489242, "p50_ms": 26.125167, "p95_ms": 27.310459, "p99_ms": 33.235709, "max_ms": 36.2515, "throughput_fps": 38.1046891584677},
+"process":{"vm_rss_delta_kib": 0, "peak_vm_hwm_kib": 24268, "open_fds_delta": 0, "cpu_user_ms": 5999.605, "cpu_sys_ms": 1700.366, "cpu_total_ms": 7699.971, "cpu_usage_pct": 29.3383745214728},
+"before":{"npu_frequency_mhz": 950, "npu_temperature_c": 37, "soc_temperature_c": 37, "npu_load_pct": null},
+"active":{"npu_frequency_mhz": 950, "npu_temperature_c": 40.692, "soc_temperature_c": 40.692, "npu_load_pct": null},
+"after":{"npu_frequency_mhz": 950, "npu_temperature_c": 41.615, "soc_temperature_c": 41.615, "npu_load_pct": null},
+"predictions":[[0,0.89493453502655,331.424926757812,387.408508300781,673.902282714844,908.356994628906],[5,0.798080146312714,286.026245117188,229.449462890625,1661.37414550781,745.51611328125],[0,0.797952115535736,636.961547851562,402.407775878906,850.756042480469,859.394714355469],[0,0.654176950454712,1493.66491699219,378.567077636719,1680.02124023438,869.471008300781],[0,0.54275119304657,241.076248168945,554.194152832031,371.676086425781,867.44677734375]]}

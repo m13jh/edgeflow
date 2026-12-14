@@ -255,7 +255,8 @@ int main(int argc, char** argv) try {
     for (int k = 0; k < 4; ++k) {
         LatencyStats stats;
         check(ComputeLatencyStats(samples[k], stats));
-        json << ",\n" << JsonQuote(names[k]) << ":";
+        json << ",\n"
+             << JsonQuote(names[k]) << ":";
         report::WriteLatencyStats(json, stats);
     }
     json << ",\n\"process\":";

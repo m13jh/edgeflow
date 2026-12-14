@@ -1,0 +1,11 @@
+{
+"model":"mobile","sha256":"bc66943ea85ec0dd8a04da22c4276bfc8a4c6fe24f5ea8be7a1e5c3c22c8259d","sdk":"2.0.0b0 (35a6907d79@2024-03-24T10:31:14)","driver":"0.9.7","source":"nv12","input_path":"dma","output_mode":"float","warmup":20,"runs":1000,"dma_bindings":1,"inputs_set_per_frame":0,"output_bytes":4004,"rga_runs":1000,"cpu_fallbacks":0,"wall_fps":180.038348531915,"user_ms_frame":0.340818,"sys_ms_frame":0.788752,"cpu_ms_frame":1.12957,
+"preprocess":{"min_ms": 2.035542, "mean_ms": 2.746466124, "p50_ms": 2.699084, "p95_ms": 3.352416, "p99_ms": 3.407542, "max_ms": 3.642041, "throughput_fps": 364.104254285715},
+"inference":{"min_ms": 2.257792, "mean_ms": 2.777963166, "p50_ms": 2.566666, "p95_ms": 3.280375, "p99_ms": 3.318, "max_ms": 5.816708, "throughput_fps": 359.975975289803},
+"postprocess":{"min_ms": 0.007875, "mean_ms": 0.028565091, "p50_ms": 0.043167, "p95_ms": 0.045791, "p99_ms": 0.048417, "max_ms": 0.098583, "throughput_fps": 35007.7652474484},
+"frame":{"min_ms": 4.402125, "mean_ms": 5.552994381, "p50_ms": 5.711125, "p95_ms": 6.612667, "p99_ms": 6.689959, "max_ms": 9.188958, "throughput_fps": 180.08302032892},
+"process":{"vm_rss_delta_kib": 0, "peak_vm_hwm_kib": 18608, "open_fds_delta": 0, "cpu_user_ms": 340.818, "cpu_sys_ms": 788.752, "cpu_total_ms": 1129.57, "cpu_usage_pct": 20.3365917351195},
+"before":{"npu_frequency_mhz": 950, "npu_temperature_c": 37, "soc_temperature_c": 37, "npu_load_pct": null},
+"active":{"npu_frequency_mhz": 950, "npu_temperature_c": 38.846, "soc_temperature_c": 38.846, "npu_load_pct": null},
+"after":{"npu_frequency_mhz": 950, "npu_temperature_c": 39.769, "soc_temperature_c": 39.769, "npu_load_pct": null},
+"predictions":[[156,0.97314453125]]}

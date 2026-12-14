@@ -1,0 +1,32 @@
+{
+  "options": {
+    "warmup_runs": 20, "timed_runs": 500, "input_source": "synthetic",
+    "src_width": 1280, "src_height": 720, "src_format": "NV12", "src_memory": "dmabuf",
+    "dst_width": 224, "dst_height": 224, "dst_format": "RGB888", "dst_layout": "NHWC",
+    "resize_mode": "stretch", "pad_value": [114, 114, 114], "backends": "both"
+  },
+  "geometry": {"resized_width": 224, "resized_height": 224, "pad_left": 0, "pad_top": 0, "scale_x": 0.174999997019768, "scale_y": 0.311111122369766},
+  "results": {
+    "cpu": {"name": "cpu",
+  "throughput": {"total_wall_ms": 3275.086793, "wall_throughput_fps": 152.667709774493},
+  "latency": {"min_ms": 6.514667, "mean_ms": 6.549926266, "p50_ms": 6.543833, "p95_ms": 6.60275, "p99_ms": 6.668375, "max_ms": 6.735167, "throughput_fps": 152.673474385643},
+  "process": {
+    "before": {"vm_rss_kib": 6964, "vm_hwm_kib": 6964, "open_fds": 7, "cpu_user_ms": 146.471, "cpu_sys_ms": 3.958},
+    "after": {"vm_rss_kib": 6964, "vm_hwm_kib": 6964, "open_fds": 7, "cpu_user_ms": 3416.782, "cpu_sys_ms": 7.992},
+    "delta": {"vm_rss_delta_kib": 0, "peak_vm_hwm_kib": 6964, "open_fds_delta": 0, "cpu_user_ms": 3270.311, "cpu_sys_ms": 4.034, "cpu_total_ms": 3274.345, "cpu_usage_pct": 99.9773504323127}
+  }},
+    "rga": {"name": "rga", "rga_runs": 500, "cpu_fallbacks": 0,
+  "throughput": {"total_wall_ms": 747.667751, "wall_throughput_fps": 668.746243677427},
+  "latency": {"min_ms": 1.200791, "mean_ms": 1.49516691, "p50_ms": 1.521333, "p95_ms": 1.673292, "p99_ms": 1.700708, "max_ms": 1.720542, "throughput_fps": 668.821650152758},
+  "process": {
+    "before": {"vm_rss_kib": 7252, "vm_hwm_kib": 7252, "open_fds": 11, "cpu_user_ms": 3423.887, "cpu_sys_ms": 12.013},
+    "after": {"vm_rss_kib": 7252, "vm_hwm_kib": 7252, "open_fds": 11, "cpu_user_ms": 3428.567, "cpu_sys_ms": 252.041},
+    "delta": {"vm_rss_delta_kib": 0, "peak_vm_hwm_kib": 7252, "open_fds_delta": 0, "cpu_user_ms": 4.67999999999984, "cpu_sys_ms": 240.028, "cpu_total_ms": 244.708, "cpu_usage_pct": 32.7295111595632}
+  }}
+  },
+  "comparison": {
+    "speedup_mean": 4.38073249360501, "speedup_p50": 4.30138109145072, "speedup_fps": 4.3804039810726, "cpu_usage_diff_pct": 67.2478392727495,
+    "pixel_error": {"mae": 0.700826424319728, "max_diff": 4, "border_max_diff": 0, "compared_bytes": 150528, "letterbox_match": true}
+  },
+  "telemetry": {"before": {"npu_frequency_mhz": 950, "npu_temperature_c": 36.076, "soc_temperature_c": 37, "npu_load_pct": null}, "after": {"npu_frequency_mhz": 950, "npu_temperature_c": 37.923, "soc_temperature_c": 37.923, "npu_load_pct": null}}
+}
