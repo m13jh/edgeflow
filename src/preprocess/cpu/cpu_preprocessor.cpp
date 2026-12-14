@@ -390,6 +390,10 @@ Status CpuPreprocessor::Run(
     if (!status.ok()) {
         return status;
     }
+    // cpu 直接拒绝使用 DmaBuf 内存
+    if (dst.GetMemoryType() == MemoryType::DmaBuf) {
+        return Status::Unsupported("CPU preprocessing requires a Host destination");
+    }
     const bool fast_copy =
         config.dst_width == src.Width() &&
         config.dst_height == src.Height() &&

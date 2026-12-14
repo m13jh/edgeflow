@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 #include <vector>
 namespace edgeflow {
 namespace {
@@ -27,18 +28,53 @@ inline float ClampCoord(float v, float max_val) noexcept {
     return std::clamp(v, 0.0f, max_val);
 }
 
+// 按需反量化单个值
+template <class T>
+float Value(T v, const QuantParams& q) noexcept {
+    if constexpr (std::is_same_v<T, float>) {
+        return v;
+    }
+    return (static_cast<int>(v) - q.zp) * q.scale;
+}
+
+// 将浮点置信度阈值转换为对应的量化整数阈值, 从而直接在 INT8 整数域中进行候选框筛选, 避免对大量数据进行反量化
+template <class T>
+auto Threshold(float score, const QuantParams& q) noexcept {
+    if constexpr (std::is_same_v<T, float>) {
+        return score;
+    } else {
+        int low = -128, high = 128;
+        while (low < high) {
+            const int mid = low + (high - low) / 2;
+            if (Value(static_cast<T>(mid), q) < score) {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        return low;
+    }
+}
+
 /**
  * @brief DFL 解码: 将单个网格点上的 64 通道原始 logits 解码为 4 条边的距离 [left, top, right, bottom]
  * @param
  */
-void DecodeDflBox(const float* box_data, std::size_t hw, std::size_t grid_idx, float out_dist[4]) noexcept {
+template <class T>
+void DecodeDflBox(
+    const T* box_data,
+    const QuantParams& q,
+    std::size_t hw,
+    std::size_t grid_idx,
+    float out_dist[4]
+) noexcept {
     // 依次解码 4 条边, 0=left, 1=top, 2=right, 3=bottom
     for (std::size_t side = 0; side < 4; ++side) {
         const std::size_t base_c = side * kDflBins;
         // 1. 找 16 个 bin 中的最大值
         float max_logit = -std::numeric_limits<float>::infinity();
         for (std::size_t b = 0; b < kDflBins; ++b) {
-            const float val = box_data[(base_c + b) * hw + grid_idx];
+            const float val = Value(box_data[(base_c + b) * hw + grid_idx], q);
             if (val > max_logit) {
                 max_logit = val;
             }
@@ -47,7 +83,7 @@ void DecodeDflBox(const float* box_data, std::size_t hw, std::size_t grid_idx, f
         float exp_sum = 0.0f;
         float weighted_sum = 0.0f;
         for (std::size_t b = 0; b < kDflBins; ++b) {
-            const float e = std::exp(box_data[(base_c + b) * hw + grid_idx] - max_logit);
+            const float e = std::exp(Value(box_data[(base_c + b) * hw + grid_idx], q) - max_logit);
             exp_sum += e;
             weighted_sum += e * static_cast<float>(b);
         }
@@ -57,7 +93,9 @@ void DecodeDflBox(const float* box_data, std::size_t hw, std::size_t grid_idx, f
 
 /**
  * @brief 解码 Rockchip rknn_model_zoo 导出的 6 分支或 9 分支 YOLOv8 输出
+ * Float32 和 Int8 共用几何与 NMS
  */
+template <class T>
 Status DecodeRockchipDfl(
     const std::vector<Tensor>& outputs,
     const DetectionConfig& config,
@@ -102,12 +140,31 @@ Status DecodeRockchipDfl(
                 return Status::InvalidArgument("Score-sum tensor must have shape [1, 1, H, W] matching box/cls");
             }
         }
-        const float* box_data = box_t.Data<float>();
-        const float* cls_data = cls_t.Data<float>();
-        const float* sum_data = (sum_t != nullptr) ? sum_t->Data<float>() : nullptr;
-        if (box_data == nullptr || cls_data == nullptr || (sum_t != nullptr && sum_data == nullptr)) {
-            return Status::InvalidArgument("Rockchip YOLOv8 outputs must be valid Float32 tensors");
+        // 按尺度校验全部分支, 不允许把不同量化参数混用
+        for (const Tensor* tensor : { &box_t, &cls_t, sum_t }) {
+            if (!tensor) {
+                continue;
+            }
+            if (!tensor->Data<T>() || tensor->Desc().fmt != TensorFormat::NCHW) {
+                return Status::InvalidArgument("DFL requires matching compact NCHW tensors");
+            }
+            if constexpr (std::is_same_v<T, std::int8_t>) {
+                const auto& q = tensor->Desc().quant;
+                if (
+                    q.type != QuantType::Affine || q.zp < -128 || q.zp > 127 ||
+                    !std::isfinite(q.scale) || q.scale <= 0
+                ) {
+                    return Status::InvalidArgument("Int8 DFL requires valid affine parameters");
+                }
+            }
         }
+        const auto* box_data = box_t.Data<T>();
+        const auto* cls_data = cls_t.Data<T>();
+        const auto* sum_data = (sum_t != nullptr) ? sum_t->Data<T>() : nullptr;
+        const auto& cls_q = cls_t.Desc().quant;
+        // 把浮点置信度转换为整数比较, 减少反量化
+        const auto cls_threshold = Threshold<T>(config.conf_threshold, cls_q);
+        const auto sum_threshold = sum_t ? Threshold<T>(config.conf_threshold, sum_t->Desc().quant) : cls_threshold;
         const std::size_t hw = grid_h * grid_w;
         const float stride_x = max_w / static_cast<float>(grid_w);
         const float stride_y = max_h / static_cast<float>(grid_h);
@@ -116,34 +173,34 @@ Status DecodeRockchipDfl(
             for (std::size_t x = 0; x < grid_w; ++x) {
                 const std::size_t grid_idx = y * grid_w + x;
                 // score_sum 是该点 80 类置信度之和
-                if (sum_data != nullptr && sum_data[grid_idx] < config.conf_threshold) {
+                if (sum_data != nullptr && sum_data[grid_idx] < sum_threshold) {
                     continue;
                 }
                 // 80 个类别中找出置信度最高的类别
                 // 注意: rknn_model_zoo 导出的模型内部已做完 Sigmoid, 这里直接读概率值
-                float best_score = 0.0f;
+                T best_score = std::numeric_limits<T>::lowest();
                 std::size_t best_class = 0;
                 for (std::size_t c = 0; c < cls_c; ++c) {
-                    const float score = cls_data[c * hw + grid_idx];
+                    const T score = cls_data[c * hw + grid_idx];
                     if (score > best_score) {
                         best_score = score;
                         best_class = c;
                     }
                 }
                 // 过滤低置信度背景点
-                if (best_score < config.conf_threshold) {
+                if (best_score < cls_threshold) {
                     continue;
                 }
                 // 只有通过置信度阈值的点, 才做开销较大的 DFL Softmax 解码
                 float dist[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                DecodeDflBox(box_data, hw, grid_idx, dist);
+                DecodeDflBox(box_data, box_t.Desc().quant, hw, grid_idx, dist);
                 // 网格中心点
                 const float cx = static_cast<float>(x) + 0.5f;
                 const float cy = static_cast<float>(y) + 0.5f;
                 // 将网格坐标系下的四边距离还原为原图像素坐标 [x1, y1, x2, y2], 并裁剪到画面内
                 Detection det;
                 det.class_id = best_class;
-                det.score = best_score;
+                det.score = Value(best_score, cls_q); // 只反量化胜出的类别
                 det.x1 = ClampCoord((cx - dist[0]) * stride_x, max_w);
                 det.y1 = ClampCoord((cy - dist[1]) * stride_y, max_h);
                 det.x2 = ClampCoord((cx + dist[2]) * stride_x, max_w);
@@ -347,7 +404,9 @@ Status DecodeYoloV8(
     Status decode_status = Status::Ok();
     // 根据输出张量个数自动识别模型布局
     if (outputs.size() == 6 || outputs.size() == 9) {
-        decode_status = DecodeRockchipDfl(outputs, config, candidates);
+        decode_status = outputs.front().Desc().dtype == DataType::Int8
+                            ? DecodeRockchipDfl<std::int8_t>(outputs, config, candidates)
+                            : DecodeRockchipDfl<float>(outputs, config, candidates);
     } else if (outputs.size() == 1) {
         decode_status = DecodeSingleOutput(outputs[0], config, candidates);
     } else {

@@ -35,15 +35,29 @@ struct RknnTensorInfo {
     std::uint32_t size_with_stride = 0; // 考虑 stride 后的字节数
 };
 
+enum class RknnOutputMode {
+    Float,  // 输出转为 float
+    Native, // 原生输出
+};
+
 class RknnContext final { // final 表示这个类不能被继承
 public:
-    RknnContext() noexcept = default;
+    RknnContext() noexcept;
     ~RknnContext() noexcept;
     RknnContext(const RknnContext&) = delete;
     RknnContext& operator=(const RknnContext&) = delete;
     RknnContext(RknnContext&& other) noexcept;
     RknnContext& operator=(RknnContext&& other) noexcept;
-    Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "", bool compute_sha256 = false);
+    Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "", bool compute_sha256 = false, RknnOutputMode mode = RknnOutputMode::Float);
+
+    const std::vector<TensorDesc>& OutputDescs() const noexcept {
+        return output_descs_;
+    }
+
+    std::size_t BindingCount() const noexcept {
+        return binding_count_;
+    }
+
     Status QuerySdkVersion(RknnSdkVersion& out) const;
     void Reset() noexcept;
     // 通用推理接口，支持多输入和多输出
@@ -80,10 +94,17 @@ public:
     }
 
 private:
-    std::uint64_t handle_ = 0;                 // RKNN Runtime 模型上下文句柄
-    std::vector<RknnTensorInfo> input_attrs_;  // 模型所有输入 Tensor 的信息
-    std::vector<RknnTensorInfo> output_attrs_; // 模型所有输出 Tensor 的信息
-    std::string model_sha256_;                 // 已加载模型文件的 64 位小写 SHA-256
+    struct InputBinding;
+    Status BindInput(const Tensor& src);
+
+    RknnOutputMode output_mode_ = RknnOutputMode::Float; // 输出数据类型
+    std::vector<TensorDesc> output_descs_;               // 输出描述
+    std::unique_ptr<InputBinding> binding_;              // 缓存 Dma fd 到 NPU 的绑定状态
+    std::size_t binding_count_ = 0;                      // 发生绑定的次数
+    std::uint64_t handle_ = 0;                           // RKNN Runtime 模型上下文句柄
+    std::vector<RknnTensorInfo> input_attrs_;            // 模型所有输入 Tensor 的信息
+    std::vector<RknnTensorInfo> output_attrs_;           // 模型所有输出 Tensor 的信息
+    std::string model_sha256_;                           // 已加载模型文件的 64 位小写 SHA-256
 };
 
 } // namespace edgeflow

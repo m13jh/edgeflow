@@ -4,7 +4,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <fcntl.h>
 #include <limits>
+#include <sys/stat.h>
 #include <utility>
 
 namespace edgeflow {
@@ -237,16 +239,46 @@ bool Tensor::HasValidHostStorage() const noexcept {
     return expected != 0 && byte_size_ == expected;
 }
 
+// DMA-BUF 内存包装为 Tensor
+Status Tensor::FromExternalDmaBuf(
+    TensorDesc desc,
+    int fd,
+    void* mapped_ptr,
+    std::size_t byte_size,
+    std::shared_ptr<void> owner,
+    Tensor& out
+) {
+    const auto required = desc.ByteSize();
+    struct stat st {};
+    if (!required || fd < 0 || !owner || byte_size < required || fstat(fd, &st) != 0 ||
+        st.st_size < 0 || static_cast<std::uint64_t>(st.st_size) < byte_size) {
+        return Status::InvalidArgument("Invalid DMA-BUF tensor descriptor, fd, capacity or owner");
+    }
+    Tensor tmp;
+    tmp.desc_ = std::move(desc);
+    tmp.memory_type_ = MemoryType::DmaBuf;
+    tmp.byte_size_ = required;
+    tmp.fd_ = fd;
+    tmp.mapped_ = mapped_ptr;
+    tmp.owner_ = std::move(owner);
+    out = std::move(tmp);
+    return Status::Ok();
+}
+
 /**
- * 是否合法, 写死为 Host
+ * 是否合法
  */
 Status Tensor::Validate() const {
-    if (memory_type_ != MemoryType::Host) {
-        return Status::InvalidArgument("Only Host memory is supported");
+    // 检测是否为 DmaBuf
+    if (memory_type_ == MemoryType::DmaBuf) {
+        if (fd_ < 0 || !owner_ || !byte_size_ || byte_size_ != desc_.ByteSize())
+            return Status::InvalidArgument("Invalid DMA-BUF tensor");
+        return Status::Ok();
     }
     if (desc_.ByteSize() == 0) {
         return Status::InvalidArgument("Invalid tensor descriptor");
     }
+    // 不是 DmaBuf 检测是否为 Host
     if (!HasValidHostStorage()) {
         return Status::InvalidArgument("Tensor storage does not match descriptor");
     }

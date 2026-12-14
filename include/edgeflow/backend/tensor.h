@@ -61,6 +61,25 @@ std::size_t DataTypeSize(DataType dtype) noexcept;
 const char* DataTypeName(DataType dtype) noexcept;
 const char* TensorFormatName(TensorFormat fmt) noexcept;
 
+// 量化信息
+enum class QuantType {
+    None,   // RKNN_TENSOR_QNT_NONE 无量化
+    Affine, // RKNN_TENSOR_QNT_AFFINE 非对称仿射量化
+    Dfp     // RKNN_TENSOR_QNT_DFP 动态定点量化
+};
+
+// 量化参数
+struct QuantParams {
+    QuantType type = QuantType::None; // 量化类型
+    std::int32_t zp = 0;              // 零点偏移 Zero Point 仅在 type == QuantType::Affine 时生效
+    float scale = 0;                  // 缩放因子 Scale 仅在 type == QuantType::Affine 时生效
+    std::int8_t fl = 0;               // 小数位长度 Fractional Length 仅在 type == QuantType::Dfp 时生效
+
+    bool operator==(const QuantParams& q) const noexcept {
+        return type == q.type && zp == q.zp && scale == q.scale && fl == q.fl;
+    }
+};
+
 /**
  * 张量描述信息
  */
@@ -69,6 +88,7 @@ struct TensorDesc {
     std::vector<std::uint32_t> dims;
     DataType dtype = DataType::Unknown;
     TensorFormat fmt = TensorFormat::Undefined;
+    QuantParams quant{}; // 量化参数, 默认无量化
 
     std::size_t NumElements() const noexcept;
     std::size_t ByteSize() const noexcept;
@@ -88,7 +108,10 @@ public:
         : desc_(std::move(other.desc_)),
           memory_type_(std::exchange(other.memory_type_, MemoryType::Host)),
           byte_size_(std::exchange(other.byte_size_, 0)),
-          data_(std::exchange(other.data_, Storage{ nullptr, nullptr })) {
+          data_(std::exchange(other.data_, Storage{ nullptr, nullptr })),
+          fd_(std::exchange(other.fd_, -1)),
+          mapped_(std::exchange(other.mapped_, nullptr)),
+          owner_(std::move(other.owner_)) {
         other.desc_ = {};
     }
 
@@ -103,6 +126,9 @@ public:
         memory_type_ = std::exchange(other.memory_type_, MemoryType::Host);
         byte_size_ = std::exchange(other.byte_size_, 0);
         data_ = std::exchange(other.data_, Storage{ nullptr, nullptr });
+        fd_ = std::exchange(other.fd_, -1);
+        mapped_ = std::exchange(other.mapped_, nullptr);
+        owner_ = std::move(other.owner_);
         other.desc_ = {};
         return *this;
     }
@@ -115,6 +141,28 @@ public:
     // 分配内存, 并且复制外部数据
     static Status FromBytes(TensorDesc desc, const void* src, std::size_t byte_size, Tensor& out);
 
+    // DMA-BUF 内存包装为 Tensor
+    static Status FromExternalDmaBuf(
+        TensorDesc desc,
+        int fd,
+        void* mapped_ptr,
+        std::size_t byte_size,
+        std::shared_ptr<void> owner,
+        Tensor& out
+    );
+
+    int DmaFd() const noexcept {
+        return fd_;
+    }
+
+    void* DmaMapping() const noexcept {
+        return mapped_;
+    }
+
+    const std::shared_ptr<void>& DmaOwner() const noexcept {
+        return owner_;
+    }
+
     const TensorDesc& Desc() const noexcept {
         return desc_;
     }
@@ -124,7 +172,8 @@ public:
     }
 
     std::size_t SizeBytes() const noexcept {
-        return data_ ? byte_size_ : 0;
+        // DMA Tensor 没有 Host Storage
+        return byte_size_;
     }
 
     /**
@@ -227,7 +276,12 @@ private:
     TensorDesc desc_;
     MemoryType memory_type_ = MemoryType::Host;
     std::size_t byte_size_ = 0;
+    // Host 使用
     Storage data_{ nullptr, nullptr };
+    // DmaBuf 使用
+    int fd_ = -1;
+    void* mapped_ = nullptr;
+    std::shared_ptr<void> owner_;
 };
 
 } // namespace edgeflow

@@ -15,6 +15,7 @@
 #include <string_view>
 
 #if EDGEFLOW_WITH_RKNN
+#include "edgeflow/backend/dma_tensor.h"
 #include "edgeflow/backend/inference_backend.h"
 #include "edgeflow/backend/rknn_backend.h"
 #include "edgeflow/backend/rknn_context.h"
@@ -22,6 +23,7 @@
 #include "edgeflow/core/latency_stats.h"
 #include "edgeflow/postprocess/classification.h"
 #include "edgeflow/postprocess/detection.h"
+#include "edgeflow/postprocess/output_values.h"
 #include "edgeflow/preprocess/cpu_preprocessor.h"
 #include <algorithm>
 #include <chrono>
@@ -45,6 +47,8 @@ struct InferOptions {
     std::string task = "auto";
     std::string resize = "auto";
     std::string preprocess = "auto";
+    std::string output_mode;
+    bool zero_copy = false;
     float conf_thres = 0.25f; // 置信度阈值
     float iou_thres = 0.45f;
 };
@@ -134,12 +138,15 @@ void PrintTensor(const char* kind, const RknnTensorInfo& tensor) {
 }
 
 /**
- * 打印应用层实际返回的 Float32 输出张量摘要 (调用前已校验)
+ * 打印应用层输出张量摘要, 仅按需转换前 5 个值 (支持 Float32/Float16/Int8/UInt8)
  */
 void PrintOutputSummary(std::size_t index, const Tensor& tensor) {
     const auto& desc = tensor.Desc();
     const auto count = desc.NumElements();
-    const auto* values = tensor.Data<float>();
+    std::vector<float> values;
+    if (!ReadScores(tensor, values, 5).ok()) {
+        return;
+    }
     std::cout << "output_tensor index=" << index
               << " name=" << desc.name << " dims=[";
     for (std::size_t i = 0; i < desc.dims.size(); ++i) {
@@ -152,7 +159,7 @@ void PrintOutputSummary(std::size_t index, const Tensor& tensor) {
               << ", dtype=" << DataTypeName(desc.dtype)
               << ", fmt=" << TensorFormatName(desc.fmt)
               << ", first_values=[";
-    const auto preview_count = std::min(count, std::size_t{ 5 });
+    const auto preview_count = std::min(count, values.size());
     for (std::size_t j = 0; j < preview_count; ++j) {
         if (j != 0) {
             std::cout << ", ";
@@ -178,11 +185,17 @@ int InferImage(const InferOptions& options) {
         std::cerr << "edgeflow infer: reading " << input_path << ": " << status.message() << '\n';
         return kExitHealthFailed;
     }
-    // 2. 加载模型
+    // 2. 加载模型 (DMA 缓冲池声明早于 backend, 确保析构时槽位先归还再销毁池)
+#if EDGEFLOW_WITH_RGA
+    BufferPool pool;
+#endif
     RknnBackend backend;
     ModelConfig config;
     config.model_path = model_path;
     config.expected_sha256 = options.expected_sha256;
+    if (!options.output_mode.empty()) {
+        config.backend_options["output_mode"] = options.output_mode;
+    }
     const auto load_start = std::chrono::steady_clock::now(); // ns
     status = backend.Load(config);
     const auto load_time = std::chrono::duration<double, std::milli>(
@@ -254,12 +267,26 @@ int InferImage(const InferOptions& options) {
         prep_cfg.pad_value = { 114, 114, 114 }; // Letterbox 默认灰边 114
 
         inputs.emplace_back();
-        // 显式 rga 禁用回退, auto 交给 RGA 做约束检查和异常回退
+        // 显式 rga 或 --zero-copy 禁用回退, auto 交给 RGA 做约束检查和异常回退
         CpuPreprocessor cpu;
         IPreprocessor* preprocessor = &cpu;
 #if EDGEFLOW_WITH_RGA
-        // 指定 auto, 在 rga 失败时可退回 cpu
-        RgaPreprocessor rga({ options.preprocess == "auto" });
+        if (options.zero_copy) {
+            BufferPoolConfig pool_config;
+            pool_config.backend = BufferBackend::DmaBuf;
+            pool_config.max_slots = 1;
+            pool_config.max_bytes = input_descs.front().ByteSize();
+            status = BufferPool::Create(pool_config, pool);
+            if (status.ok()) {
+                status = AcquireDmaTensor(pool, input_descs.front(), inputs.back());
+            }
+            if (!status.ok()) {
+                std::cerr << "edgeflow infer: DMA input: " << status.message() << '\n';
+                return kExitHealthFailed;
+            }
+        }
+        // 指定 auto 且未启用 zero-copy 时, 在 rga 失败时可退回 cpu
+        RgaPreprocessor rga({ options.preprocess == "auto" && !options.zero_copy });
         if (options.preprocess != "cpu") {
             preprocessor = &rga;
         }
@@ -327,22 +354,30 @@ int InferImage(const InferOptions& options) {
         return kExitHealthFailed;
     }
     // 9. 对最后一次正式推理结果进行后处理
-    if (output_tensors.empty()) {
-        std::cerr << "edgeflow infer: model returned no outputs\n";
+    if (output_tensors.empty() || output_tensors.size() != backend.OutputDescs().size()) {
+        std::cerr << "edgeflow infer: model returned unexpected output count\n";
         return kExitHealthFailed;
     }
-    // 逐个校验输出张量是否为非空有效的 Float32 数据
+    if (options.zero_copy || !options.output_mode.empty()) {
+        std::cout << "RKNN input: " << (options.zero_copy ? "DMA-BUF" : "Host")
+                  << ", bindings=" << backend.raw_context().BindingCount()
+                  << ", output[0]=" << DataTypeName(output_tensors.front().Desc().dtype) << '\n';
+    }
+    // 逐个校验输出张量合法性及其与模型输出描述的数据类型一致性
     for (std::size_t i = 0; i < output_tensors.size(); ++i) {
-        if (output_tensors[i].Data<float>() == nullptr || output_tensors[i].Desc().NumElements() == 0) {
-            std::cerr << "edgeflow infer: invalid Float32 output at index " << i << '\n';
+        if (
+            !output_tensors[i].Validate().ok() ||
+            output_tensors[i].Desc().NumElements() == 0 ||
+            output_tensors[i].Desc().dtype != backend.OutputDescs()[i].dtype
+        ) {
+            std::cerr << "edgeflow infer: invalid output at index " << i << '\n';
             return kExitHealthFailed;
         }
     }
     // 根据 --task 与输出张量布局路由到 classify / detect / summary
     std::vector<ClassPrediction> predictions;
     std::vector<Detection> detections;
-    // 单输出分支: 从 Tensor 拷贝出 std::vector<float>
-    // 兼容原有 TopKPredictions 接口, 并捕获内存异常
+    // 单输出分支: 按需将 Float32/Float16/量化输出转换为 std::vector<float> 供 TopKPredictions 使用
     if (resolved_task == ResolvedInferTask::Classify) {
         if (output_tensors.size() != 1) {
             std::cerr << "edgeflow infer: --task classify requires exactly 1 output tensor, got "
@@ -350,12 +385,12 @@ int InferImage(const InferOptions& options) {
             return kExitHealthFailed;
         }
         const auto& tensor = output_tensors.front();
-        const auto* values = tensor.Data<float>();
-        const auto count = tensor.Desc().NumElements();
         try {
-            // 兼容原有 vector<float> 分类接口, 此拷贝不计入推理耗时。
-            const std::vector<float> scores(values, values + count);
-            status = TopKPredictions(scores, options.topk, predictions);
+            std::vector<float> scores;
+            status = ReadScores(tensor, scores);
+            if (status.ok()) {
+                status = TopKPredictions(scores, options.topk, predictions);
+            }
             if (!status.ok()) {
                 std::cerr << "edgeflow infer: classification postprocess failed: "
                           << status.message() << '\n';
@@ -518,6 +553,22 @@ int RunInferCommand(int argc, char* argv[]) {
                 return kExitUsage;
             }
             task = argv[++i];
+        } else if (flag == "--output-mode") {
+            if (!options.output_mode.empty() || i + 1 == argc) {
+                std::cerr << "edgeflow infer: missing or duplicate --output-mode\n";
+                return kExitUsage;
+            }
+            options.output_mode = argv[++i];
+            if (options.output_mode != "float" && options.output_mode != "native") {
+                std::cerr << "edgeflow infer: --output-mode must be float or native\n";
+                return kExitUsage;
+            }
+        } else if (flag == "--zero-copy") {
+            if (options.zero_copy) {
+                std::cerr << "edgeflow infer: duplicate --zero-copy\n";
+                return kExitUsage;
+            }
+            options.zero_copy = true;
         } else if (flag == "--preprocess") {
             if (preprocess || i + 1 == argc) {
                 std::cerr << "edgeflow infer: duplicate or missing --preprocess value\n";
@@ -585,8 +636,12 @@ int RunInferCommand(int argc, char* argv[]) {
     options.preprocess = preprocess.value_or(options.preprocess);
     options.conf_thres = conf_thres.value_or(options.conf_thres);
     options.iou_thres = iou_thres.value_or(options.iou_thres);
+    if (options.zero_copy && options.preprocess == "cpu") {
+        std::cerr << "edgeflow infer: --zero-copy requires RGA preprocessing\n";
+        return kExitUsage;
+    }
 #if !EDGEFLOW_WITH_RGA
-    if (options.preprocess == "rga") {
+    if (options.preprocess == "rga" || options.zero_copy) {
         std::cerr << "edgeflow infer: RGA preprocess backend is disabled (EDGEFLOW_WITH_RGA=OFF)\n";
         return kExitHealthFailed;
     }

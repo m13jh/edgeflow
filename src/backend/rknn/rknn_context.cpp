@@ -4,6 +4,7 @@
 #include "edgeflow/core/status.h"
 #include "rknn_api.h"
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -389,68 +390,69 @@ bool InputShapeMatches(const TensorDesc& desc, const RknnTensorInfo& attr) {
 }
 
 /**
- * 校验单个输出属性并构造对应的 Float32 TensorDesc
+ * 校验单个输出属性并构造对应的 TensorDesc
  */
-Status BuildOutputDesc(const RknnTensorInfo& attr, TensorDesc& out_desc) {
+Status BuildOutputDesc(const RknnTensorInfo& attr, RknnOutputMode mode, TensorDesc& out_desc) {
+    // 默认输出 32 float
+    TensorDesc tmp = { attr.name, attr.dims, DataType::Float32, MapFormat(attr.format) };
     if (
-        attr.n_elems == 0 ||
-        attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
+        tmp.fmt == TensorFormat::NC1HWC2 ||
+        (tmp.fmt == TensorFormat::Undefined && attr.format != "UNDEFINED")
     ) {
-        return Status::RuntimeError("RunTensors: invalid element count for output " + std::to_string(attr.index));
+        return Status::Unsupported("Unsupported RKNN output layout: " + attr.format);
     }
-    TensorDesc desc{
-        attr.name,
-        attr.dims,
-        DataType::Float32,
-        MapFormat(attr.format)
-    };
-    // 当前阶段不支持分块输出布局
-    if (desc.fmt == TensorFormat::NC1HWC2) {
-        return Status::Unsupported("NC1HWC2 output is not supported");
+    // 原生输出模型
+    if (mode == RknnOutputMode::Native) {
+        if (attr.type == "INT8") {
+            tmp.dtype = DataType::Int8;
+        } else if (attr.type == "UINT8") {
+            tmp.dtype = DataType::UInt8;
+        } else if (attr.type == "FLOAT16") {
+            tmp.dtype = DataType::Float16;
+        } else if (attr.type == "FLOAT32") {
+            tmp.dtype = DataType::Float32;
+        } else {
+            return Status::Unsupported("Unsupported native output type: " + attr.type);
+        }
+        // 量化参数
+        if (attr.qnt_type == "AFFINE_ASYMMETRIC") {
+            if (!std::isfinite(attr.scale) || attr.scale <= 0) {
+                return Status::InvalidArgument("Invalid affine scale");
+            }
+            tmp.quant = { QuantType::Affine, attr.zp, attr.scale, 0 };
+        } else if (attr.qnt_type == "DFP") {
+            tmp.quant = { QuantType::Dfp, 0, 0, attr.fl };
+        } else if (attr.qnt_type != "NONE") {
+            return Status::Unsupported("Unknown output quantization: " + attr.qnt_type);
+        }
+        if (tmp.ByteSize() != attr.size) {
+            return Status::Unsupported("Noncompact native output");
+        }
     }
-    // 未知布局不能冒充普通紧凑张量
-    if (desc.fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
-        return Status::Unsupported("Unknown RKNN output format");
+    if (tmp.NumElements() != attr.n_elems || !tmp.ByteSize() || tmp.ByteSize() > UINT32_MAX) {
+        return Status::RuntimeError("Invalid RKNN output descriptor");
     }
-    const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
-    if (desc.NumElements() != attr.n_elems || desc.ByteSize() != expected_bytes) {
-        return Status::RuntimeError("RunTensors: invalid output descriptor");
-    }
-    out_desc = std::move(desc);
+    out_desc = std::move(tmp);
     return Status::Ok();
 }
 
 /**
  * 判断调用方传入的 outputs 是否可以直接复用为 is_prealloc = 1 的目标缓冲
+ * 复用必须同时匹配类型和量化信息, 避免跨模型复用旧的 zp/scale
+ * rknn_outputs_get() 模型输出必须使用 Host 内存, 不能使用 DmaBuf
  */
-bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<RknnTensorInfo>& output_attrs) {
-    if (outputs.size() != output_attrs.size()) {
+bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<TensorDesc>& descs) {
+    if (outputs.size() != descs.size()) {
         return false;
     }
     for (std::size_t i = 0; i < outputs.size(); ++i) {
-        const Tensor& tensor = outputs[i];
-        const RknnTensorInfo& attr = output_attrs[i];
+        const auto& t = outputs[i];
+        const auto& a = t.Desc();
+        const auto& b = descs[i];
         if (
-            attr.n_elems == 0 ||
-            attr.n_elems > std::numeric_limits<std::uint32_t>::max() / sizeof(float)
-        ) {
-            return false;
-        }
-        const TensorFormat expected_fmt = MapFormat(attr.format);
-        if (expected_fmt == TensorFormat::NC1HWC2) {
-            return false;
-        }
-        if (expected_fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
-            return false;
-        }
-        const std::size_t expected_bytes = static_cast<std::size_t>(attr.n_elems) * sizeof(float);
-        if (
-            !tensor.Validate().ok() ||
-            tensor.Desc().dtype != DataType::Float32 ||
-            tensor.Desc().dims != attr.dims ||
-            tensor.Desc().fmt != expected_fmt ||
-            tensor.SizeBytes() != expected_bytes ||
-            tensor.Desc().name != attr.name
+            t.GetMemoryType() != MemoryType::Host || !t.Validate().ok() ||
+            a.name != b.name || a.dtype != b.dtype || a.dims != b.dims ||
+            a.fmt != b.fmt || !(a.quant == b.quant)
         ) {
             return false;
         }
@@ -459,6 +461,88 @@ bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<RknnT
 }
 
 } // namespace
+
+// 缓存和管理 DMA-BUF 零拷贝输入绑定
+struct RknnContext::InputBinding {
+    rknn_context ctx{};             // rknn 句柄
+    rknn_tensor_mem* mem = nullptr; // NPU 获得的指向 DmaBuf 内存的句柄
+    int fd = -1;                    // 记录当前绑定的是哪一块外部 DmaBuf
+    void* mapping = nullptr;        // 映射的内存
+    std::shared_ptr<void> owner;    //  就由 owner 强引用着外部缓冲区, 防止内存池提前把它释放或复用
+
+    ~InputBinding() {
+        if (mem) {
+            (void)rknn_destroy_mem(ctx, mem);
+        }
+    }
+};
+
+/**
+ * 绑定输入的 DmaBuf 内存
+ */
+Status RknnContext::BindInput(const Tensor& src) {
+    const auto& d = src.Desc();
+    if (
+        d.dtype != DataType::UInt8 || d.fmt != TensorFormat::NHWC ||
+        d.dims.size() != 4 || d.dims[0] != 1 || d.dims[3] != 3 || !src.DmaMapping()
+    ) {
+        return Status::Unsupported("DMA input requires mapped, compact NHWC UInt8 RGB");
+    }
+    const auto& owner = src.DmaOwner();
+    if (
+        binding_ && binding_->fd == src.DmaFd() &&
+        binding_->mapping == src.DmaMapping() &&
+        !binding_->owner.owner_before(owner) &&
+        !owner.owner_before(binding_->owner)
+    ) {
+        return Status::Ok();
+    }
+    const auto ctx = static_cast<rknn_context>(handle_);
+    rknn_tensor_attr attr{};
+    int ret = rknn_query(ctx, RKNN_QUERY_INPUT_ATTR, &attr, sizeof(attr));
+    if (ret != RKNN_SUCC) {
+        return MapRknnError(ret, "query DMA input");
+    }
+    // 2.0.0b0 在 set_io_mem 后把原生 NHWC 报成 [1,1,H,W,3]。
+    // 本上下文只接受固定形状, 首次检查模型步长, 换槽仍由 RunTensors 逐次检查张量
+    if (!binding_) {
+        rknn_tensor_attr native{};
+        ret = rknn_query(ctx, RKNN_QUERY_NATIVE_NHWC_INPUT_ATTR, &native, sizeof(native));
+        if (ret != RKNN_SUCC) {
+            return MapRknnError(ret, "query native NHWC");
+        }
+        if (
+            native.fmt != RKNN_TENSOR_NHWC || native.n_dims != 4 ||
+            !std::equal(d.dims.begin(), d.dims.end(), native.dims) ||
+            (native.w_stride && native.w_stride != d.dims[2]) ||
+            (native.h_stride && native.h_stride != d.dims[1]) ||
+            native.size != src.SizeBytes() || native.size_with_stride != src.SizeBytes()
+        ) {
+            return Status::Unsupported("Incompatible native DMA stride or size");
+        }
+    }
+    auto next = std::make_unique<InputBinding>();
+    next->ctx = ctx;
+    next->owner = owner;
+    next->fd = src.DmaFd();
+    next->mapping = src.DmaMapping();
+    next->mem = rknn_create_mem_from_fd(ctx, next->fd, next->mapping, static_cast<uint32_t>(src.SizeBytes()), 0);
+    if (!next->mem) {
+        return Status::Unsupported("rknn_create_mem_from_fd rejected this buffer");
+    }
+    attr.type = RKNN_TENSOR_UINT8;
+    attr.fmt = RKNN_TENSOR_NHWC;
+    attr.pass_through = 0;
+    ret = rknn_set_io_mem(ctx, next->mem, &attr);
+    if (ret != RKNN_SUCC) {
+        return MapRknnError(ret, "rknn_set_io_mem");
+    }
+    binding_ = std::move(next);
+    ++binding_count_;
+    return Status::Ok();
+}
+
+RknnContext::RknnContext() noexcept = default;
 
 /**
  * 析构时释放持有的 RKNN 上下文资源
@@ -471,10 +555,15 @@ RknnContext::~RknnContext() noexcept {
  * 移动构造, 接管源对象的 RKNN 句柄与张量属性并置空源对象
  */
 RknnContext::RknnContext(RknnContext&& other) noexcept
-    : handle_(std::exchange(other.handle_, 0)),
+    : output_mode_(other.output_mode_),
+      output_descs_(std::move(other.output_descs_)),
+      binding_(std::move(other.binding_)),
+      binding_count_(std::exchange(other.binding_count_, 0)),
+      handle_(std::exchange(other.handle_, 0)),
       input_attrs_(std::move(other.input_attrs_)),
       output_attrs_(std::move(other.output_attrs_)),
       model_sha256_(std::move(other.model_sha256_)) {
+    other.output_descs_.clear();
     other.input_attrs_.clear();
     other.output_attrs_.clear();
     other.model_sha256_.clear();
@@ -486,10 +575,15 @@ RknnContext::RknnContext(RknnContext&& other) noexcept
 RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
     if (this != &other) {
         Reset();
+        output_mode_ = other.output_mode_;
+        output_descs_ = std::move(other.output_descs_);
+        binding_ = std::move(other.binding_);
+        binding_count_ = std::exchange(other.binding_count_, 0);
         handle_ = std::exchange(other.handle_, 0);
         input_attrs_ = std::move(other.input_attrs_);
         output_attrs_ = std::move(other.output_attrs_);
         model_sha256_ = std::move(other.model_sha256_);
+        other.output_descs_.clear();
         other.model_sha256_.clear();
         other.input_attrs_.clear();
         other.output_attrs_.clear();
@@ -501,6 +595,10 @@ RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
  * 销毁当前 RKNN 上下文句柄并清空输入输出属性缓存
  */
 void RknnContext::Reset() noexcept {
+    binding_.reset();
+    binding_count_ = 0;
+    output_descs_.clear();
+    output_mode_ = RknnOutputMode::Float;
     if (handle_ != 0) {
         (void)rknn_destroy(static_cast<rknn_context>(handle_));
         handle_ = 0;
@@ -513,7 +611,7 @@ void RknnContext::Reset() noexcept {
 /**
  * 校验并加载指定路径的 RKNN 模型, 初始化上下文并缓存输入输出张量属性
  */
-Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256, bool compute_sha256) {
+Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256, bool compute_sha256, RknnOutputMode mode) {
     if (model_path.empty()) {
         return Status::InvalidArgument("model path must not be empty");
     }
@@ -594,6 +692,14 @@ Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view
         if (!status.ok()) {
             return status;
         }
+        // 加载时构造输出模板
+        candidate.output_mode_ = mode;
+        for (const auto& attr : candidate.output_attrs_) {
+            status = BuildOutputDesc(attr, mode, candidate.output_descs_.emplace_back());
+            if (!status.ok()) {
+                return status;
+            }
+        }
         candidate.model_sha256_ = std::move(actual_sha256);
         *this = std::move(candidate);
         return Status::Ok();
@@ -647,6 +753,10 @@ Status RknnContext::RunTensors(
         return Status::RuntimeError("RunTensors: invalid output tensor count");
     }
     try {
+        const bool dma = inputs.front().GetMemoryType() == MemoryType::DmaBuf;
+        if (!dma && binding_) {
+            return Status::Unsupported("Reload model before switching DMA input to Host");
+        }
         // 3. 创建 RKNN 输入数组
         // TODO(perf): 当前每帧会做一次小型堆分配; 实测单线程开销可忽略, 后续 P3 多线程压测若出现分配器竞争再改为复用缓冲
         std::vector<rknn_input> raw_inputs(inputs.size());
@@ -684,6 +794,13 @@ Status RknnContext::RunTensors(
             if (!InputShapeMatches(desc, attr)) {
                 return Status::InvalidArgument("RunTensors: input shape mismatch, index=" + std::to_string(i));
             }
+            // todo: 目前禁止混合或多输入时部分绑定, 只支持单输入
+            if (tensor.GetMemoryType() == MemoryType::DmaBuf) {
+                if (inputs.size() != 1) {
+                    return Status::Unsupported("DMA requires a single model input");
+                }
+                continue;
+            }
             // 3.7 填充 RKNN 输入结构体
             rknn_input& input = raw_inputs[i];
             input.index = attr.index;
@@ -694,19 +811,14 @@ Status RknnContext::RunTensors(
             input.fmt = fmt;
         }
         // 4. 判断走 复用路径 还是 首次分配路径
-        const bool reuse_outputs = OutputsCanReuse(outputs, output_attrs_);
+        const bool reuse_outputs = OutputsCanReuse(outputs, output_descs_);
         std::vector<Tensor> allocated;
         if (!reuse_outputs) {
             allocated.reserve(output_attrs_.size());
-            for (const RknnTensorInfo& attr : output_attrs_) {
-                TensorDesc desc;
-                Status status = BuildOutputDesc(attr, desc);
-                if (!status.ok()) {
-                    return status;
-                }
+            for (const TensorDesc& desc : output_descs_) {
                 Tensor tensor;
                 // 使用不清零分配, 避免驱动写入前的无效双写
-                status = Tensor::AllocateUninitialized(std::move(desc), tensor);
+                Status status = Tensor::AllocateUninitialized(desc, tensor);
                 if (!status.ok()) {
                     return status;
                 }
@@ -719,20 +831,27 @@ Status RknnContext::RunTensors(
         std::vector<rknn_output> raw_outputs(output_attrs_.size());
         for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
             raw_outputs[i].index = static_cast<std::uint32_t>(i);
-            raw_outputs[i].want_float = 1;
+            raw_outputs[i].want_float = (output_mode_ == RknnOutputMode::Float);
             raw_outputs[i].is_prealloc = 1;
-            raw_outputs[i].buf = target_outputs[i].MutableData<float>();
+            raw_outputs[i].buf = target_outputs[i].RawMutableData();
             raw_outputs[i].size = static_cast<std::uint32_t>(target_outputs[i].SizeBytes());
         }
         const auto ctx = static_cast<rknn_context>(handle_);
         const auto input_count = static_cast<std::uint32_t>(raw_inputs.size());
         const auto output_count = static_cast<std::uint32_t>(raw_outputs.size());
         // 6. 执行 rknn_inputs_set -> rknn_run -> rknn_outputs_get -> rknn_outputs_release
-        int ret = rknn_inputs_set(ctx, input_count, raw_inputs.data());
-        if (ret != RKNN_SUCC) {
-            return MapRknnError(ret, "rknn_inputs_set");
+        if (dma) {
+            auto status = BindInput(inputs.front());
+            if (!status.ok()) {
+                return status;
+            }
+        } else {
+            const int rc = rknn_inputs_set(ctx, input_count, raw_inputs.data());
+            if (rc != RKNN_SUCC) {
+                return MapRknnError(rc, "rknn_inputs_set");
+            }
         }
-        ret = rknn_run(ctx, nullptr);
+        int ret = rknn_run(ctx, nullptr);
         if (ret != RKNN_SUCC) {
             return MapRknnError(ret, "rknn_run");
         }
@@ -740,6 +859,7 @@ Status RknnContext::RunTensors(
         // 即使 is_prealloc = 1, 仍需通过 OutputReleaseGuard 调用 rknn_outputs_release 清理驱动内部状态
         OutputReleaseGuard guard(ctx, output_count, raw_outputs.data(), ret == RKNN_SUCC);
         if (ret != RKNN_SUCC) {
+            // rknn_outputs_get 未成功, armed_ = false
             // 复用路径下已可能被部分写入, 清空避免调用方读到半残数据
             if (reuse_outputs) {
                 outputs.clear();
@@ -748,14 +868,14 @@ Status RknnContext::RunTensors(
         }
         // 7. 校验驱动返回的实际输出字节数
         for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
-            const std::size_t expected_bytes = static_cast<std::size_t>(output_attrs_[i].n_elems) * sizeof(float);
-            if (raw_outputs[i].buf == nullptr || raw_outputs[i].size != expected_bytes) {
+            const std::size_t expected_bytes = output_descs_[i].ByteSize();
+            if (raw_outputs[i].buf != target_outputs[i].RawData() || raw_outputs[i].size != expected_bytes) {
                 (void)guard.Release();
                 if (reuse_outputs) {
                     outputs.clear();
                 }
                 return Status::RuntimeError(
-                    "RunTensors: invalid float output " + std::to_string(i) +
+                    "RunTensors: invalid output " + std::to_string(i) +
                     ": expected " + std::to_string(expected_bytes) +
                     " bytes, got " + std::to_string(raw_outputs[i].size) +
                     (raw_outputs[i].buf == nullptr ? " (null buffer)" : "")

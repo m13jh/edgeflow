@@ -30,32 +30,45 @@ TensorFormat MapFormat(std::string_view format) noexcept {
 /**
  * 校验 RknnBackend 私有配置
  */
-Status ParseBackendOptions(const ModelConfig& config, std::string_view& core_mask) {
+Status ParseBackendOptions(const ModelConfig& config, std::string_view& core_mask, RknnOutputMode& mode) {
     core_mask = {};
+    mode = RknnOutputMode::Float;
     // 遍历私有配置
     for (const auto& [key, value] : config.backend_options) {
-        if (key != "core_mask") {
-            return Status::InvalidArgument("Unknown RKNN backend option: " + key);
-        }
-        if (value == "auto") {
-            core_mask = "auto";
-        } else if (value == "0") {
-            core_mask = "core0";
-        } else if (value == "1") {
-            core_mask = "core1";
-        } else if (value == "0_1") {
-            core_mask = "core0_1";
+        if (key == "output_mode") {
+            if (value == "native") {
+                mode = RknnOutputMode::Native;
+            } else if (value == "float") {
+                mode = RknnOutputMode::Float;
+            } else {
+                return Status::InvalidArgument("output_mode must be float or native");
+            }
+            continue;
+        } else if (key == "core_mask") {
+            if (value == "auto") {
+                core_mask = "auto";
+            } else if (value == "0") {
+                core_mask = "core0";
+            } else if (value == "1") {
+                core_mask = "core1";
+            } else if (value == "0_1") {
+                core_mask = "core0_1";
+            } else {
+                return Status::InvalidArgument("Invalid RKNN core_mask: " + value);
+            }
+            continue;
+
         } else {
-            return Status::InvalidArgument("Invalid RKNN core_mask: " + value);
+            return Status::InvalidArgument("Unknown RKNN backend option: " + key);
         }
     }
     return Status::Ok();
 }
 
 /**
- * 构建 RknnBackend 对外张量描述
+ * 构建 RknnBackend 对外张量描述, 这里之构造输入描述
  */
-Status BuildTensorDescs(const std::vector<RknnTensorInfo>& attrs, bool is_input, std::vector<TensorDesc>& out) {
+Status BuildTensorDescs(const std::vector<RknnTensorInfo>& attrs, std::vector<TensorDesc>& out) {
     if (attrs.empty()) {
         return Status::RuntimeError("RKNN tensor attributes are empty");
     }
@@ -74,26 +87,20 @@ Status BuildTensorDescs(const std::vector<RknnTensorInfo>& attrs, bool is_input,
         if (desc.fmt == TensorFormat::Undefined && attr.format != "UNDEFINED") {
             return Status::Unsupported("Unknown RKNN tensor format: " + attr.format);
         }
-        if (is_input) {
-            // 与当前 RunTensors 支持的输入布局保持一致
-            if (desc.fmt != TensorFormat::NHWC && desc.fmt != TensorFormat::NCHW) {
-                return Status::Unsupported("Unsupported RKNN input format: " + attr.format);
-            }
-            // 输入描述采用推荐的应用层数据类型
-            // 这里我没有直接把所有模型的输入类型都设置成 UInt8,
-            // 因为后面可能部署深度估计, SSC, 视觉几何融合等模型,
-            // 其中部分输入本身就是浮点数据
-            if (attr.type == "INT8" || attr.type == "UINT8") {
-                desc.dtype = DataType::UInt8;
-            } else if (attr.type == "FLOAT16" || attr.type == "FLOAT32") {
-                desc.dtype = DataType::Float32;
-            } else {
-                return Status::Unsupported("Unsupported RKNN native input dtype: " + attr.type);
-            }
-        } else {
-            // 底层 want_float = 1
-            // 输出始终按照实际返回的 Float32 描述
+        // 与当前 RunTensors 支持的输入布局保持一致
+        if (desc.fmt != TensorFormat::NHWC && desc.fmt != TensorFormat::NCHW) {
+            return Status::Unsupported("Unsupported RKNN input format: " + attr.format);
+        }
+        // 输入描述采用推荐的应用层数据类型
+        // 这里我没有直接把所有模型的输入类型都设置成 UInt8,
+        // 因为后面可能部署深度估计, SSC, 视觉几何融合等模型,
+        // 其中部分输入本身就是浮点数据
+        if (attr.type == "INT8" || attr.type == "UINT8") {
+            desc.dtype = DataType::UInt8;
+        } else if (attr.type == "FLOAT16" || attr.type == "FLOAT32") {
             desc.dtype = DataType::Float32;
+        } else {
+            return Status::Unsupported("Unsupported RKNN native input dtype: " + attr.type);
         }
         // 检查形状与元素数量
         if (desc.NumElements() == 0 || desc.NumElements() != attr.n_elems) {
@@ -123,13 +130,14 @@ Status RknnBackend::Load(const ModelConfig& config) {
         }
         // 2. 校验后端私有配置
         std::string_view core_mask;
-        Status status = ParseBackendOptions(config, core_mask);
+        RknnOutputMode mode = RknnOutputMode::Float;
+        Status status = ParseBackendOptions(config, core_mask, mode);
         if (!status.ok()) {
             return status;
         }
         // 3. 创建临时 Context
         RknnContext candidate;
-        status = candidate.LoadFromFile(config.model_path, config.expected_sha256, config.compute_model_sha256);
+        status = candidate.LoadFromFile(config.model_path, config.expected_sha256, config.compute_model_sha256, mode);
         if (!status.ok()) {
             return status;
         }
@@ -142,19 +150,13 @@ Status RknnBackend::Load(const ModelConfig& config) {
         }
         // 5. 构造临时输入输出描述
         std::vector<TensorDesc> new_input_descs;
-        std::vector<TensorDesc> new_output_descs;
-        status = BuildTensorDescs(candidate.inputs(), true, new_input_descs);
-        if (!status.ok()) {
-            return status;
-        }
-        status = BuildTensorDescs(candidate.outputs(), false, new_output_descs);
+        status = BuildTensorDescs(candidate.inputs(), new_input_descs);
         if (!status.ok()) {
             return status;
         }
         // 6. 全部成功后, 提交新模型和张量描述
         ctx_ = std::move(candidate);
         input_descs_ = std::move(new_input_descs);
-        output_descs_ = std::move(new_output_descs);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
         return Status::RuntimeError("out of memory");
@@ -176,7 +178,6 @@ bool RknnBackend::IsLoaded() const noexcept {
 void RknnBackend::Reset() noexcept {
     ctx_.Reset();
     input_descs_.clear();
-    output_descs_.clear();
 }
 
 BackendCapabilities RknnBackend::Capabilities() const {
@@ -194,7 +195,8 @@ const std::vector<TensorDesc>& RknnBackend::InputDescs() const noexcept {
 }
 
 const std::vector<TensorDesc>& RknnBackend::OutputDescs() const noexcept {
-    return output_descs_;
+    // 返回逻辑布局的实际输出类型和量化参数
+    return ctx_.OutputDescs();
 }
 
 Status RknnBackend::QuerySdkVersion(RknnSdkVersion& out) const {

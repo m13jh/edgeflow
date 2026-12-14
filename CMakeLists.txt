@@ -305,6 +305,21 @@ if (EDGEFLOW_WITH_RKNN)
         NAME edgeflow_rknn_tests
         COMMAND edgeflow_rknn_tests
     )
+
+    add_executable(step5_probe
+        tests/hardware/step5_probe.cpp
+    )
+
+    target_include_directories(step5_probe
+        SYSTEM PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn/include"
+    )
+
+    target_link_libraries(step5_probe
+        PRIVATE
+            edgeflow_core
+            ${RKNN_RUNTIME_LIB}
+    )
 endif()
 
 if (EDGEFLOW_WITH_RGA)
@@ -320,4 +335,38 @@ if (EDGEFLOW_WITH_RGA)
         NAME edgeflow_rga_tests
         COMMAND edgeflow_rga_tests
     )
+endif()
+
+if (EDGEFLOW_WITH_RKNN AND EDGEFLOW_WITH_RGA)
+    add_executable(edgeflow_step5_tests
+        tests/hardware/test_step5.cpp
+    )
+
+    add_executable(step5_ab
+        benchmarks/step5_ab.cpp
+    )
+
+    foreach(target IN ITEMS edgeflow_step5_tests step5_ab)
+        target_compile_definitions(${target}
+            PRIVATE
+                STEP5_YOLO="${CMAKE_CURRENT_SOURCE_DIR}/models/yolov8n.rknn"
+                STEP5_BUS="${CMAKE_CURRENT_SOURCE_DIR}/models/bus.jpg"
+        )
+        target_link_libraries(${target}
+            PRIVATE
+                edgeflow_rknn
+                edgeflow_rga
+        )
+    endforeach()
+
+    target_include_directories(step5_ab
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/telemetry"
+    )
+
+    add_test(
+        NAME edgeflow_step5_tests
+        COMMAND edgeflow_step5_tests
+    )
+    set_tests_properties(edgeflow_step5_tests PROPERTIES SKIP_RETURN_CODE 77)
 endif()

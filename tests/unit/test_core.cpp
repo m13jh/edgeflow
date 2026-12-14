@@ -9,9 +9,14 @@
 #include "edgeflow/metrics/benchmark.h"
 #include "edgeflow/postprocess/classification.h"
 #include "edgeflow/postprocess/detection.h"
+#include "edgeflow/postprocess/output_values.h"
+#include "edgeflow/preprocess/cpu_preprocessor.h"
+#include "edgeflow/preprocess/frame.h"
+#include "edgeflow/preprocess/preprocessor.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -1589,6 +1594,150 @@ void TestDecodeYoloV8SingleAndRockchipDfl() {
     }
 }
 
+/** 测试原生仿射 Int8 YOLOv8 6/9 分支解码（负原始分数、精确边界阈值、全拒绝哨兵与非法量化参数拦截）。 */
+void TestDecodeYoloV8NativeInt8() {
+    using namespace edgeflow;
+
+    for (bool with_sum : { false, true }) {
+        std::vector<Tensor> q;
+        std::vector<Tensor> f;
+        auto add = [&](std::uint32_t channels, int zp, float scale, int val) {
+            TensorDesc d{
+                "branch",
+                { 1, channels, 1, 1 },
+                DataType::Int8,
+                TensorFormat::NCHW,
+                { QuantType::Affine, zp, scale, 0 }
+            };
+            CHECK(Tensor::Allocate(d, q.emplace_back()).ok());
+            d.dtype = DataType::Float32;
+            d.quant = {};
+            CHECK(Tensor::Allocate(d, f.emplace_back()).ok());
+            std::fill_n(q.back().MutableData<std::int8_t>(), channels, static_cast<std::int8_t>(val));
+            std::fill_n(f.back().MutableData<float>(), channels, (val - zp) * scale);
+        };
+        for (int scale = 0; scale < 3; ++scale) {
+            add(64, 0, 1.0f, -12);
+            for (int side = 0; side < 4; ++side) {
+                q.back().MutableData<std::int8_t>()[16 * side] = 0;
+                f.back().MutableData<float>()[16 * side] = 0.0f;
+            }
+            add(80, -120, 1.0f / 256.0f, -120);
+            if (scale == 0) {
+                // (-56 - (-120)) / 256 == 0.25, 测试原始值为负且恰好等于阈值时仍被保留
+                q.back().MutableData<std::int8_t>()[17] = -56;
+                f.back().MutableData<float>()[17] = 0.25f;
+            }
+            if (with_sum) {
+                add(1, -10, 1.0f / 32.0f, -2);
+            }
+        }
+        std::vector<Detection> actual;
+        std::vector<Detection> expected;
+        DetectionConfig cfg;
+        CHECK(DecodeYoloV8(f, cfg, expected).ok() && expected.size() == 1U);
+        CHECK(DecodeYoloV8(q, cfg, actual).ok() && actual.size() == 1U);
+        if (expected.empty() || actual.empty()) {
+            continue;
+        }
+        const auto first = actual.front();
+        CHECK(first.class_id == 17U && first.score == 0.25f);
+        CHECK(std::fabs(first.x1 - expected[0].x1) < 1e-5f && std::fabs(first.y2 - expected[0].y2) < 1e-5f);
+
+        // 略高于 0.25 必须被滤除
+        cfg.conf_threshold = std::nextafter(0.25f, 1.0f);
+        CHECK(DecodeYoloV8(q, cfg, actual).ok() && actual.empty());
+
+        cfg.conf_threshold = 0.25f;
+        if (with_sum) {
+            q[2].MutableData<std::int8_t>()[0] = -3;
+            CHECK(DecodeYoloV8(q, cfg, actual).ok() && actual.empty());
+            q[2].MutableData<std::int8_t>()[0] = 127;
+        }
+
+        // 127 也达不到 1.0f，阈值哨兵 128 不得截断为 int8_t
+        q[1].MutableData<std::int8_t>()[17] = 127;
+        cfg.conf_threshold = 1.0f;
+        CHECK(DecodeYoloV8(q, cfg, actual).ok() && actual.empty());
+
+        // 非法 scale 与混合类型必须拦截
+        auto bad = q[1].Desc();
+        bad.quant.scale = 0.0f;
+        CHECK(Tensor::Allocate(bad, q[1]).ok());
+        CHECK(!DecodeYoloV8(q, cfg, actual).ok());
+        q[1] = std::move(f[1]);
+        CHECK(!DecodeYoloV8(q, cfg, actual).ok());
+    }
+}
+
+/** 测试外部 DMA-BUF Tensor 生命周期/校验、CPU 与 Mock 拒绝写入/读取 DMA，以及 HalfToFloat/ReadScores 转换。 */
+void TestExternalDmaTensorAndOutputValues() {
+    using namespace edgeflow;
+
+    ScopedTempFile tmp("tensor_owner", std::vector<std::uint8_t>(64));
+    const int fd = ::open(tmp.path().c_str(), O_RDONLY | O_CLOEXEC);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    TensorDesc d{ "input", { 1, 2, 2, 3 }, DataType::UInt8, TensorFormat::NHWC };
+    std::shared_ptr<void> owner = std::make_shared<int>(123);
+    std::weak_ptr<void> weak = owner;
+    Tensor t;
+    CHECK(!Tensor::FromExternalDmaBuf(d, -1, nullptr, 12, owner, t).ok());
+    CHECK(!Tensor::FromExternalDmaBuf(d, fd, nullptr, 11, owner, t).ok());
+    CHECK(!Tensor::FromExternalDmaBuf(d, fd, nullptr, 65, owner, t).ok());
+    CHECK(!Tensor::FromExternalDmaBuf(d, fd, nullptr, 12, {}, t).ok());
+    CHECK(Tensor::FromExternalDmaBuf(d, fd, nullptr, 64, owner, t).ok());
+    owner.reset();
+    CHECK(!weak.expired() && t.Validate().ok() && t.SizeBytes() == 12U);
+    CHECK(!t.RawData() && !t.MutableData<std::uint8_t>() && CanReuseOutput(t, d));
+
+    Tensor moved(std::move(t));
+    CHECK(!t.Validate().ok() && t.DmaFd() == -1 && moved.DmaFd() == fd);
+
+    // CPU 预处理器不得静默替换或未同步写入 DMA 目标
+    Frame img;
+    CHECK(Frame::AllocateHost({ 2, 2, PixelFormat::RGB888 }, img).ok());
+    PreprocessConfig cfg;
+    cfg.dst_width = 2;
+    cfg.dst_height = 2;
+    cfg.output_name = d.name;
+    CHECK(CpuPreprocessor().Run(img, cfg, moved).code() == ErrorCode::Unsupported);
+    CHECK(moved.DmaFd() == fd);
+
+    // MockBackend 仅允许 Host 输入，必须拦截 DMA 输入
+    {
+        MockBackendSpec spec;
+        spec.input_descs = { d };
+        MockBackend mock(spec);
+        ModelConfig mcfg;
+        mcfg.model_path = "virtual.rknn";
+        CHECK(mock.Load(mcfg).ok());
+        std::vector<Tensor> dma_in;
+        dma_in.push_back(std::move(moved));
+        std::vector<Tensor> mock_out;
+        CHECK(mock.Run(dma_in, mock_out).code() == ErrorCode::Unsupported);
+        moved = std::move(dma_in.front());
+    }
+
+    moved = Tensor{};
+    CHECK(weak.expired() && ::fcntl(fd, F_GETFD) >= 0);
+    (void)::close(fd);
+
+    // HalfToFloat & ReadScores 转换校验
+    CHECK(HalfToFloat({ 0x3c00 }) == 1.0f && HalfToFloat({ 0xbc00 }) == -1.0f);
+    CHECK(HalfToFloat({ 1 }) == std::ldexp(1.0f, -24));
+    CHECK(std::isinf(HalfToFloat({ 0x7c00 })) && std::isnan(HalfToFloat({ 0x7e00 })));
+    CHECK(std::signbit(HalfToFloat({ 0x8000 })));
+
+    Tensor u;
+    d.quant = { QuantType::Affine, 128, 0.25f, 0 };
+    CHECK(Tensor::Allocate(d, u).ok());
+    std::vector<float> values;
+    CHECK(ReadScores(u, values, 1).ok() && values.size() == 1U && values[0] == -32.0f);
+}
+
 } // namespace
 
 /**
@@ -1610,6 +1759,8 @@ int main() {
     TestRunBenchmarkAndJsonReport();
     TestDetectionIoUAndNms();
     TestDecodeYoloV8SingleAndRockchipDfl();
+    TestDecodeYoloV8NativeInt8();
+    TestExternalDmaTensorAndOutputValues();
 
     if (g_failures == 0) {
         std::cout << "[PASS] all edgeflow_unit_tests passed\n";

@@ -211,6 +211,10 @@ Status MockBackend::Run(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
                 actual.fmt != expected.fmt) {
                 return Status::InvalidArgument("MockBackend: input descriptor mismatch at index " + std::to_string(i));
             }
+            // Mock 只支持 Host 内存
+            if (tensor.GetMemoryType() != MemoryType::Host) {
+                return Status::Unsupported("MockBackend requires Host input");
+            }
             const auto* bytes = static_cast<const unsigned char*>(tensor.RawData());
             seed = (seed * 31u + bytes[0]) % 1000u;
         }

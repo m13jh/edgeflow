@@ -210,13 +210,15 @@ Status MapDetectionsToOriginal(
  * 判断输出 Tensor 是否可以复用
  */
 bool CanReuseOutput(const Tensor& dst, const TensorDesc& expected) noexcept {
-    if (!dst.Validate().ok() || dst.GetMemoryType() != MemoryType::Host) {
+    // Host 与 DMA 均可复用, CPU 路径单独限制写入
+    if (!dst.Validate().ok()) {
         return false;
     }
     const TensorDesc& actual = dst.Desc();
     return actual.name == expected.name &&
            actual.dims == expected.dims &&
            actual.dtype == expected.dtype &&
+           actual.quant == expected.quant &&
            actual.fmt == expected.fmt &&
            dst.SizeBytes() == expected.ByteSize();
 }

@@ -32,7 +32,7 @@ public:
 private:
     RknnContext ctx_;
     std::vector<TensorDesc> input_descs_;
-    std::vector<TensorDesc> output_descs_;
+    // 输出描述由 ctx_ 缓存，避免维护两套类型映射
 };
 
 } // namespace edgeflow

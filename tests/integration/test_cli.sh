@@ -85,6 +85,11 @@ check_exit 2 infer --input a.jpg --iou-thres -0.1
 check_exit 2 infer --input a.jpg --iou-thres 1.1
 check_exit 2 infer --input a.jpg --iou-thres inf
 check_exit 2 infer --input a.jpg --iou-thres 0.4 --iou-thres 0.5
+check_exit 2 infer --input a.jpg --output-mode
+check_exit 2 infer --input a.jpg --output-mode int8
+check_exit 2 infer --input a.jpg --output-mode native --output-mode float
+check_exit 2 infer --input a.jpg --zero-copy --zero-copy
+check_exit 2 infer --input a.jpg --preprocess cpu --zero-copy
 
 # bench 子命令帮助与非法参数检查
 check_exit 0 bench --help
@@ -177,7 +182,7 @@ if [ "$rga_enabled" -eq 0 ]; then
     check_exit 1 bench preprocess --backend rga --src 64x64 --dst 32x32 --warmup 1 --runs 1
     check_exit 1 bench preprocess --backend both --src 64x64 --dst 32x32 --warmup 1 --runs 1
 
-    # 关闭 RGA 时 --preprocess rga 应在参数解析后立即拦截并输出明确错误信息
+    # 关闭 RGA 时 --preprocess rga 与 --zero-copy 应在参数解析后立即拦截并输出明确错误信息
     no_rga_infer_rc=0
     no_rga_infer_out=$("$EDGEFLOW" infer --input "$tmp_dir/nonexistent.jpg" --preprocess rga 2>&1) || no_rga_infer_rc=$?
     if [ "$no_rga_infer_rc" -eq 1 ] && echo "$no_rga_infer_out" | grep -q "EDGEFLOW_WITH_RGA=OFF"; then
@@ -185,6 +190,16 @@ if [ "$rga_enabled" -eq 0 ]; then
     else
         echo "[FAIL] edgeflow infer --preprocess rga error check failed (rc=$no_rga_infer_rc)" >&2
         echo "$no_rga_infer_out" >&2
+        failures=$((failures + 1))
+    fi
+
+    no_rga_zc_rc=0
+    no_rga_zc_out=$("$EDGEFLOW" infer --input "$tmp_dir/nonexistent.jpg" --zero-copy 2>&1) || no_rga_zc_rc=$?
+    if [ "$no_rga_zc_rc" -eq 1 ] && echo "$no_rga_zc_out" | grep -q "EDGEFLOW_WITH_RGA=OFF"; then
+        echo "[PASS] edgeflow infer --zero-copy failed fast with EDGEFLOW_WITH_RGA=OFF message"
+    else
+        echo "[FAIL] edgeflow infer --zero-copy error check failed (rc=$no_rga_zc_rc)" >&2
+        echo "$no_rga_zc_out" >&2
         failures=$((failures + 1))
     fi
 
@@ -277,6 +292,26 @@ if [ "$rknn_enabled" -eq 1 ] && [ -r "$default_model" ] && [ -r "$dog_jpg" ] && 
         echo "[FAIL] edgeflow infer missing '---- Top5 ----' or '(skipped)' SHA-256 for mobilenet_v1" >&2
         failures=$((failures + 1))
     fi
+
+    cls_native_out=$("$EDGEFLOW" infer --model "$default_model" --input "$dog_jpg" --output-mode native --runs 2)
+    if echo "$cls_native_out" | grep -q "^RKNN input: Host, bindings=0, output\[0\]=Float16$" && echo "$cls_native_out" | grep -q "0\.935059 - 156"; then
+        echo "[PASS] edgeflow infer mobilenet_v1 --output-mode native (Host Float16)"
+    else
+        echo "[FAIL] edgeflow infer mobilenet_v1 --output-mode native check failed" >&2
+        echo "$cls_native_out" >&2
+        failures=$((failures + 1))
+    fi
+
+    if [ "$rga_enabled" -eq 1 ] && [ -r /dev/rga ] && [ -w /dev/rga ] && [ -r /dev/dma_heap/system ] && [ -w /dev/dma_heap/system ]; then
+        cls_dma_out=$("$EDGEFLOW" infer --model "$default_model" --input "$dog_jpg" --zero-copy --output-mode native --runs 2)
+        if echo "$cls_dma_out" | grep -q "^RKNN input: DMA-BUF, bindings=1, output\[0\]=Float16$" && echo "$cls_dma_out" | grep -q "0\.935059 - 156"; then
+            echo "[PASS] edgeflow infer mobilenet_v1 --zero-copy --output-mode native (DMA-BUF bindings=1)"
+        else
+            echo "[FAIL] edgeflow infer mobilenet_v1 --zero-copy --output-mode native check failed" >&2
+            echo "$cls_dma_out" >&2
+            failures=$((failures + 1))
+        fi
+    fi
     if command -v python3 >/dev/null 2>&1; then
         bench_json=$("$EDGEFLOW" bench rknn --model "$default_model" --input "$dog_jpg" --warmup 1 --runs 2)
         if printf '%s' "$bench_json" | python3 -c "import json, sys; d = json.load(sys.stdin); h = d['options']['model_sha256']; assert len(h) == 64 and all(c in '0123456789abcdef' for c in h) and 'cpu_usage_pct' in d['process']['delta'] and 'npu_load_pct' in d['telemetry']['active']"; then
@@ -302,6 +337,26 @@ if [ "$rknn_enabled" -eq 1 ] && [ -r "$yolo_model" ] && [ -r "$bus_jpg" ] && [ -
         echo "[FAIL] edgeflow infer detection output unexpected for yolov8n + bus.jpg" >&2
         echo "$yolo_out" >&2
         failures=$((failures + 1))
+    fi
+
+    yolo_native_out=$("$EDGEFLOW" infer --model "$yolo_model" --input "$bus_jpg" --output-mode native --runs 2)
+    if echo "$yolo_native_out" | grep -q "^RKNN input: Host, bindings=0, output\[0\]=Int8$" && echo "$yolo_native_out" | grep -q "^---- Detections (5) ----$"; then
+        echo "[PASS] edgeflow infer yolov8n --output-mode native (Host Int8, 5 detections)"
+    else
+        echo "[FAIL] edgeflow infer yolov8n --output-mode native check failed" >&2
+        echo "$yolo_native_out" >&2
+        failures=$((failures + 1))
+    fi
+
+    if [ "$rga_enabled" -eq 1 ] && [ -r /dev/rga ] && [ -w /dev/rga ] && [ -r /dev/dma_heap/system ] && [ -w /dev/dma_heap/system ]; then
+        yolo_dma_out=$("$EDGEFLOW" infer --model "$yolo_model" --input "$bus_jpg" --zero-copy --output-mode native --runs 2)
+        if echo "$yolo_dma_out" | grep -q "^RKNN input: DMA-BUF, bindings=1, output\[0\]=Int8$" && echo "$yolo_dma_out" | grep -q "^---- Detections (5) ----$"; then
+            echo "[PASS] edgeflow infer yolov8n --zero-copy --output-mode native (DMA-BUF bindings=1, 5 detections)"
+        else
+            echo "[FAIL] edgeflow infer yolov8n --zero-copy --output-mode native check failed" >&2
+            echo "$yolo_dma_out" >&2
+            failures=$((failures + 1))
+        fi
     fi
 
     # 跨分辨率推理回归 1: 640x640 bus.jpg -> 224x224 mobilenet_v1 (分类默认 Stretch, 分别验证 cpu 与 auto/rga)
@@ -468,8 +523,11 @@ PY
                 failures=$((failures + 1))
             fi
 
-            # 奇数宽 641x640 (stride=1923 不满足 RGA 4 字节对齐): auto 回退 CPU, rga 严格拒绝
+            # 奇数宽 641x640 (stride=1923 不满足 RGA 4 字节对齐): auto 回退 CPU, rga / --zero-copy 严格拒绝
             check_exit 1 infer --model "$yolo_model" --input "$odd_jpg" --preprocess rga
+            if [ -r /dev/dma_heap/system ] && [ -w /dev/dma_heap/system ]; then
+                check_exit 1 infer --model "$yolo_model" --input "$odd_jpg" --zero-copy
+            fi
             odd_det_auto=$("$EDGEFLOW" infer --model "$yolo_model" --input "$odd_jpg" --preprocess auto)
             if echo "$odd_det_auto" | grep -q "(cpu \[rga fallback\], letterbox 641x640 -> 640x640)" && echo "$odd_det_auto" | grep -q " - bus (id=5) \["; then
                 echo "[PASS] edgeflow infer unaligned 641x640 auto fell back to CPU and detected bus"

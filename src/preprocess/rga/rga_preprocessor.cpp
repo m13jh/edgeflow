@@ -155,7 +155,12 @@ Status RunRga(const Frame& src, const PreprocessConfig& config, const LetterboxI
         return Status::Unsupported("RGA input import failed");
     }
     // 当前 EdgeFlow 的输出 Tensor 使用 Host 内存, 所以直接使用
-    ScopedRgaHandle output(importbuffer_virtualaddr(dst.RawMutableData(), static_cast<int>(dst.SizeBytes())));
+    const auto dst_bytes = static_cast<int>(dst.SizeBytes());
+    ScopedRgaHandle output(
+        dst.GetMemoryType() == MemoryType::DmaBuf
+            ? importbuffer_fd(dst.DmaFd(), dst_bytes)
+            : importbuffer_virtualaddr(dst.RawMutableData(), dst_bytes)
+    );
     if (!output.Get()) {
         return Status::Unsupported("RGA output import failed");
     }
@@ -262,7 +267,8 @@ Status RgaPreprocessor::Run(
     }
     // rga 失败策略
     auto fallback = [&](Status reason, Tensor& target) {
-        if (!options_.allow_cpu_fallback) {
+        // DMA 目标不能静默回退, 调用方应显式改用 Host 后重试
+        if (!options_.allow_cpu_fallback || target.GetMemoryType() == MemoryType::DmaBuf) {
             return reason;
         }
         cpu_fallbacks_.fetch_add(1, std::memory_order_relaxed);
@@ -277,6 +283,14 @@ Status RgaPreprocessor::Run(
         }
         // 判断内存是否可复用, 而不用删除了重新申请
         const bool reuse = CanReuseOutput(dst, desc);
+        // 当使用 DmaBuf 封装 Tensor 时, 会有 RGA 和 Tensor 都使用 DmaBuf
+        // 防止 RGA 对同一块内存原地又读又写
+        if (
+            dst.GetMemoryType() == MemoryType::DmaBuf &&
+            (!reuse || dst.DmaFd() == src.DmaFd())
+        ) {
+            return Status::InvalidArgument("DMA-BUF destination mismatches model or aliases source");
+        }
         if (!reuse) {
             status = Tensor::AllocateUninitialized(std::move(desc), allocated);
             if (!status.ok()) {
