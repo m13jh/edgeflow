@@ -78,4 +78,27 @@ Status Status::Unsupported(std::string message) {
     return Status(ErrorCode::Unsupported, std::move(message));
 }
 
+// 超时
+Status Status::TimedOut(std::string message) {
+    return Status(ErrorCode::TimedOut, std::move(message));
+}
+
+// 取消
+// 取消边界: Queued 阶段支持实时超时淘汰与调用方主动取消
+// 一旦进入 Running (已调用 rknn_run), 底层驱动不可安全强杀
+// Worker 等待硬件自然返回后再标记状态并释放资源, 绝不做 pthread_cancel
+Status Status::Cancelled(std::string message) {
+    return Status(ErrorCode::Cancelled, std::move(message));
+}
+
+// 队列满拒绝
+Status Status::ResourceExhausted(std::string message) {
+    return Status(ErrorCode::ResourceExhausted, std::move(message));
+}
+
+// 调度器未启动或正在关闭
+Status Status::Unavailable(std::string message) {
+    return Status(ErrorCode::Unavailable, std::move(message));
+}
+
 } // namespace edgeflow

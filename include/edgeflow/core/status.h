@@ -6,13 +6,17 @@ namespace edgeflow {
 
 // 统一错误码
 enum class ErrorCode {
-    Ok = 0,           // 成功
-    InvalidArgument,  // 无效参数
-    NotFound,         // 资源未找到
-    PermissionDenied, // 权限不足
-    IoError,          // IO错误
-    RuntimeError,     // 运行错误
-    Unsupported,      // 不支持
+    Ok = 0,            // 成功
+    InvalidArgument,   // 无效参数
+    NotFound,          // 资源未找到
+    PermissionDenied,  // 权限不足
+    IoError,           // IO错误
+    RuntimeError,      // 运行错误
+    Unsupported,       // 不支持
+    TimedOut,          // 超时
+    Cancelled,         // 取消
+    ResourceExhausted, // 资源耗尽
+    Unavailable,       // 不可用
 };
 
 /**
@@ -67,6 +71,10 @@ public:
     static Status IoError(std::string message);
     static Status RuntimeError(std::string message);
     static Status Unsupported(std::string message);
+    static Status TimedOut(std::string message);
+    static Status Cancelled(std::string message);
+    static Status ResourceExhausted(std::string message);
+    static Status Unavailable(std::string message);
 
 private:
     // 只允许通过工厂方法创建指定错误状态

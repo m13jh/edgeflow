@@ -1,27 +1,29 @@
 # EdgeFlow
 
-面向 Rockchip RK3576 等嵌入式 Linux 边缘设备的轻量级 C++17 AI 推理运行时与诊断工具（当前版本：`v0.2.0`）。
+面向 Rockchip RK3576 等嵌入式 Linux 边缘设备的轻量级 C++17 AI 推理运行时与诊断工具（当前版本：`v0.3.0`）。
 
-## 核心特性（v0.2.0）
+## 核心特性（v0.3.0）
 
 - **板端健康诊断 (`doctor`)**：探测内存、NPU/RGA/MPP/DMA-BUF 设备节点读写权限、温区温度、NPU 频率与模型可读性，输出标准 JSON。
-- **统一推理抽象 (`IInferenceBackend` / `Tensor`)**：解耦通用张量、模型配置与后端能力，提供真实 `RknnBackend`（RAII 封装 `rknn_context`，SDK 头文件严格 `PRIVATE` 隔离）与无硬件可测的 `MockBackend`，原生支持多输出模型与 NPU 绑核（`core_mask`）。
-- **模型完整性与资源泄漏监控**：支持单次读盘的零 TOCTOU 模型 SHA-256 校验（`--sha256`），内置 Linux `/proc/self` 进程 `VmRSS` / `VmHWM` / `open_fds` 泄漏探针。
-- **分类与目标检测推理 (`infer`)**：支持 `--task <auto|classify|detect>` 自动识别图像分类（Top-K）与 YOLOv8 目标检测（兼容 Rockchip 6/9 分支 DFL 与原生单输出布局 + NMS），并提供无头可视化画框脚本 [`scripts/draw_detections.py`](scripts/draw_detections.py)。
-- **硬件性能与长稳压测 (`bench rknn`)**：支持合成张量或真实图像输入、预热与万次长稳压测、NPU `core_mask` 切换，输出包含 P50/P95/P99、墙钟吞吐、RSS/FD 差值与温频遥测的标准 JSON 报告。
-- **跨平台可测性与故障注入**：支持 `-DEDGEFLOW_WITH_RKNN=OFF` 脱离硬件在任意主机编译运行离线单测与故障注入测试。
+- **统一推理抽象 (`IInferenceBackend` / `Tensor`)**：解耦通用张量、模型配置与后端能力，提供真实 `RknnBackend`（RAII 封装 `rknn_context`，SDK 头文件严格 `PRIVATE` 隔离）与无硬件可测的 `MockBackend`，原生支持多输出模型、`is_prealloc = 1` 输出原地复用、原生量化输出（`--output-mode native` / `want_float = 0`）与 NPU 绑核（`core_mask`）。
+- **RGA 硬件预处理与 CPU 回退 (`IPreprocessor`)**：支持 `RGB888 / BGR888 / RGBA8888 / NV12` 与 `Stretch / Letterbox` 缩放及原图检测框精确反算；基于 `librga` IM2D 加速（`1080p NV12 -> 640×640` 加速约 `5–7×`），不满足对齐/缩放硬件约束时按策略自动回退 `CpuPreprocessor` 或显式拒绝。
+- **有界缓冲池与 DMA-BUF 零拷贝**：实现 `ScopedFd`、`/dev/dma_heap/system` 分配器（`mmap` + `DMA_BUF_IOCTL_SYNC`）与线程安全有界 `BufferPool`；支持 RGA 直写 DMA-BUF `Tensor` 并经 `rknn_create_mem_from_fd` + `rknn_set_io_mem` 零拷贝送入 NPU（`--zero-copy`）。
+- **模型完整性与资源泄漏监控**：支持单次读盘的零 TOCTOU 模型 SHA-256 校验（`--sha256`），内置 Linux `/proc/self` 进程 `VmRSS` / `VmHWM` / `open_fds` 与 CPU 占比探针。
+- **分类与目标检测推理 (`infer`)**：支持 `--task <auto|classify|detect>` 自动识别图像分类（Top-K）与 YOLOv8 目标检测（兼容 Rockchip 6/9 分支 DFL 与原生单输出布局 + NMS），支持任意分辨率输入并附带无头可视化画框脚本 [`scripts/draw_detections.py`](scripts/draw_detections.py)。
+- **硬件性能与预处理压测 (`bench rknn` / `bench preprocess`)**：支持 NPU 万次长稳压测与 CPU vs RGA 预处理延迟、CPU 占比及像素误差（MAE / Max Diff）对照，输出标准 JSON 报告。
+- **跨平台可测性与故障注入**：支持 `-DEDGEFLOW_WITH_RKNN=OFF -DEDGEFLOW_WITH_RGA=OFF` 脱离硬件在任意主机编译运行离线单测与故障注入测试。
 
 ## 目录结构
 
 ```text
 edgeflow/
 ├── apps/                 # CLI 入口 (edgeflow: version / doctor / infer / bench)
-├── benchmarks/           # RK3576 归档 JSON 压测基线
+├── benchmarks/           # RK3576 归档 JSON 压测基线与对照程序 (native_rknn_bench / step5_ab)
 ├── configs/              # 板端环境基线快照 (device-report.json)
-├── docs/                 # 基线与性能验收文档 (01-baseline.md / 02-rknn-benchmark.md)
-├── include/edgeflow/     # 公共头文件 (core / backend / postprocess / metrics)
+├── docs/                 # 基线、性能报告与并发探针复盘 (01~05)
+├── include/edgeflow/     # 公共头文件 (core / backend / preprocess / postprocess / metrics)
 ├── scripts/              # 设备盘点与检测结果画框脚本 (draw_detections.py)
-├── src/                  # 模块实现 (core / backend/{rknn,mock} / postprocess / telemetry)
+├── src/                  # 模块实现 (core / backend/{rknn,mock} / preprocess/{cpu,rga} / postprocess / telemetry)
 ├── tests/                # 自动化测试 (unit / fault_injection / hardware / integration)
 └── third_party/rknn/     # 锁定的 RKNN C API 头文件 (2.0.0b0)
 ```
@@ -31,12 +33,13 @@ edgeflow/
 - Linux（AArch64 板端或 x86_64 主机）
 - CMake >= 3.20，Ninja，支持 C++17 的编译器（GCC 13+ / Clang）
 - `libjpeg` 开发库（Ubuntu：`libjpeg-dev`）
-- 板端启用 RKNN 时需系统预装 `/lib/librknnrt.so`（`2.0.0b0`）
+- 板端启用 RKNN 时需系统预装 `/usr/lib/librknnrt.so`（`2.0.0b0`）
+- 板端启用 RGA 时需系统预装 `librga` 与 `/usr/include/rga/im2d.h`（`1.10.1`）
 - 检测结果画框脚本可选依赖：系统自带 `python3-cairo` + `GdkPixbuf`（或 `Pillow`）
 
 ## 快速构建与测试
 
-### 1. 板端构建（默认启用 RKNN）
+### 1. 板端构建（默认启用 RKNN + RGA）
 
 ```bash
 # Release 构建与全量测试（测性能请使用 Release）
@@ -50,12 +53,13 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
-### 2. 无硬件环境构建（关闭 RKNN）
+### 2. 无硬件环境构建（关闭 RKNN 与 RGA）
 
 ```bash
-cmake -S . -B build/norknn -G Ninja -DCMAKE_BUILD_TYPE=Debug -DEDGEFLOW_WITH_RKNN=OFF
-cmake --build build/norknn
-ctest --test-dir build/norknn --output-on-failure
+cmake -S . -B build/offline -G Ninja -DCMAKE_BUILD_TYPE=Debug \
+  -DEDGEFLOW_WITH_RKNN=OFF -DEDGEFLOW_WITH_RGA=OFF
+cmake --build build/offline
+ctest --test-dir build/offline --output-on-failure
 ```
 
 ## CLI 使用示例
@@ -73,10 +77,11 @@ ctest --test-dir build/norknn --output-on-failure
   --input /usr/share/model/dog_224x224.jpg \
   --warmup 10 --runs 100 --topk 5
 
-# YOLOv8 目标检测推理（--task auto 自动识别 6/9 分支或单输出 3D 检测模型）
+# YOLOv8 目标检测推理（任意分辨率 RGA Letterbox + DMA-BUF 零拷贝 + 原生 INT8 输出）
 ./build/release/edgeflow infer \
   --model ./models/yolov8n.rknn \
   --input ./models/bus.jpg \
+  --preprocess auto --resize letterbox --zero-copy --output-mode native \
   --conf-thres 0.25 --iou-thres 0.45
 
 # 一键将 YOLOv8 检测框画回原图保存
@@ -84,6 +89,12 @@ python3 ./scripts/draw_detections.py \
   --model ./models/yolov8n.rknn \
   --input ./models/bus.jpg \
   --output ./models/bus_det.jpg
+
+# CPU vs RGA 预处理压测（1080p NV12 DMA-BUF -> 640x640 Letterbox）
+./build/release/edgeflow bench preprocess \
+  --src 1920x1080 --dst 640x640 --src-format nv12 --memory dmabuf \
+  --resize letterbox --warmup 20 --runs 500 \
+  --output ./benchmarks/local-prep.json
 
 # RKNN 硬件压测（10,000 次长稳测试并导出 JSON 报告）
 ./build/release/edgeflow bench rknn \
@@ -106,3 +117,5 @@ python3 ./scripts/draw_detections.py \
 - [01 - RK3576 硬件与 MobileNetV1 推理基线（v0.1.0）](docs/01-baseline.md)
 - [02 - RK3576 RKNN 压测基线与 P1 验收报告（v0.2.0）](docs/02-rknn-benchmark.md)
 - [03 - EdgeFlow 与原生 RKNN C API 公平性能对比报告](docs/03-native-vs-edgeflow.md)
+- [04 - RK3576 RGA 硬件预处理与 DMA-BUF 零拷贝性能报告（v0.3.0）](docs/04-rga-dmabuf-benchmark.md)
+- [05 - RK3576 双核 NPU / RGA 并发探针与内核崩溃事故复盘（P3 Step 0）](docs/05-rk3576-concurrency-probe.md)

@@ -369,4 +369,21 @@ if (EDGEFLOW_WITH_RKNN AND EDGEFLOW_WITH_RGA)
         COMMAND edgeflow_step5_tests
     )
     set_tests_properties(edgeflow_step5_tests PROPERTIES SKIP_RETURN_CODE 77)
+
+    add_executable(p3_probe
+        tests/hardware/p3_probe.cpp
+    )
+
+    target_include_directories(p3_probe
+        SYSTEM PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn/include"
+            "${RGA_INCLUDE_DIR}"
+    )
+
+    target_link_libraries(p3_probe
+        PRIVATE
+            edgeflow_core
+            ${RKNN_RUNTIME_LIB}
+            ${RGA_LIB}
+    )
 endif()
