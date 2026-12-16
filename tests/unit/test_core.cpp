@@ -189,6 +189,40 @@ void TestStatus() {
 
     const auto unsupported = edgeflow::Status::Unsupported("not impl");
     CHECK(unsupported.code() == edgeflow::ErrorCode::Unsupported);
+
+    const auto timed_out = edgeflow::Status::TimedOut("deadline reached");
+    CHECK(!timed_out.ok());
+    CHECK(timed_out.code() == edgeflow::ErrorCode::TimedOut);
+    CHECK(timed_out.message() == "deadline reached");
+
+    const auto cancelled = edgeflow::Status::Cancelled("user cancelled");
+    CHECK(!cancelled.ok());
+    CHECK(cancelled.code() == edgeflow::ErrorCode::Cancelled);
+    CHECK(cancelled.message() == "user cancelled");
+
+    const auto exhausted = edgeflow::Status::ResourceExhausted("queue full");
+    CHECK(!exhausted.ok());
+    CHECK(exhausted.code() == edgeflow::ErrorCode::ResourceExhausted);
+    CHECK(exhausted.message() == "queue full");
+
+    const auto unavailable = edgeflow::Status::Unavailable("scheduler stopped");
+    CHECK(!unavailable.ok());
+    CHECK(unavailable.code() == edgeflow::ErrorCode::Unavailable);
+    CHECK(unavailable.message() == "scheduler stopped");
+
+    // 3. ErrorCodeName 名称映射
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::Ok)) == "Ok");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::InvalidArgument)) == "InvalidArgument");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::NotFound)) == "NotFound");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::PermissionDenied)) == "PermissionDenied");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::IoError)) == "IoError");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::RuntimeError)) == "RuntimeError");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::Unsupported)) == "Unsupported");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::TimedOut)) == "TimedOut");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::Cancelled)) == "Cancelled");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::ResourceExhausted)) == "ResourceExhausted");
+    CHECK(std::string(edgeflow::ErrorCodeName(edgeflow::ErrorCode::Unavailable)) == "Unavailable");
+    CHECK(std::string(edgeflow::ErrorCodeName(static_cast<edgeflow::ErrorCode>(999))) == "Unknown");
 }
 
 /**

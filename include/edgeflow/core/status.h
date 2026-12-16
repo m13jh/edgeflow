@@ -19,6 +19,8 @@ enum class ErrorCode {
     Unavailable,       // 不可用
 };
 
+const char* ErrorCodeName(ErrorCode code) noexcept;
+
 /**
  * 统一操作返回状态
  *

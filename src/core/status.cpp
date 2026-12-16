@@ -2,6 +2,37 @@
 
 namespace edgeflow {
 
+const char* ErrorCodeName(ErrorCode code) noexcept {
+    switch (code) {
+    case ErrorCode::Ok:
+        return "Ok";
+    case ErrorCode::InvalidArgument:
+        return "InvalidArgument";
+    case ErrorCode::NotFound:
+        return "NotFound";
+    case ErrorCode::PermissionDenied:
+        return "PermissionDenied";
+    case ErrorCode::IoError:
+        return "IoError";
+    case ErrorCode::RuntimeError:
+        return "RuntimeError";
+    case ErrorCode::Unsupported:
+        return "Unsupported";
+    case ErrorCode::TimedOut:
+        return "TimedOut";
+    case ErrorCode::Cancelled:
+        return "Cancelled";
+    case ErrorCode::ResourceExhausted:
+        return "ResourceExhausted";
+    case ErrorCode::Unavailable:
+        return "Unavailable";
+    default:
+        return "Unknown";
+    }
+}
+
+/******************************* Status ***********************************************/
+
 /**
  * 私有构造函数, 按错误码与错误信息构造 Status
  */

@@ -1245,14 +1245,19 @@ int main(int argc, char** argv) try {
     if (fact == "mem") {
         RunFactMem(targets);
     } else if (fact == "single-core") {
+        // 单核 NPU 推理测试
         RunFactSingleCore(targets, iters);
     } else if (fact == "rga") {
+        // RGA 单独测试, 不依赖模型
         RunFactRga(iters);
     } else if (fact == "dual-init-concur") {
+        // 并发推理测试: 独立初始化多个上下文
         RunFactConcur(targets, ConcurMode::DualInit, iters);
     } else if (fact == "dup-concur") {
+        // 并发推理测试: 通过 dup 方式并发
         RunFactConcur(targets, ConcurMode::DupProperOrder, iters);
     } else if (fact == "share-weight-concur") {
+        // 并发推理测试: 共享权重方式并发
         RunFactConcur(targets, ConcurMode::ShareWeight, iters);
     } else if (fact == "dma-dup") {
         RunFactDma(targets, ConcurMode::DupProperOrder, iters);

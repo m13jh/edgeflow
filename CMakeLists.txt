@@ -48,6 +48,8 @@ add_library(edgeflow_core STATIC
     src/preprocess/cpu/cpu_preprocessor.cpp
     src/core/dma_buf.cpp
     src/core/buffer_pool.cpp
+    src/scheduler/request.cpp
+    src/scheduler/bounded_queue.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -253,6 +255,19 @@ target_link_libraries(edgeflow_buffer_pool_tests
 add_test(
     NAME edgeflow_buffer_pool_tests
     COMMAND edgeflow_buffer_pool_tests
+)
+
+add_executable(edgeflow_scheduler_queue_tests
+    tests/unit/test_scheduler_queue.cpp
+)
+
+target_link_libraries(edgeflow_scheduler_queue_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_scheduler_queue_tests
+    COMMAND edgeflow_scheduler_queue_tests
 )
 
 add_executable(edgeflow_dma_buf_tests
