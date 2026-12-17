@@ -1,13 +1,16 @@
 #include "edgeflow/backend/mock_backend.h"
 #include "edgeflow/core/sha256.h"
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <utility>
 
 namespace edgeflow {
@@ -17,7 +20,28 @@ constexpr std::uint32_t kMaxGeneratedOutputs = 64;
 
 struct MockOptions {
     std::uint32_t num_outputs = 0;
+    std::optional<std::uint64_t> delay_us;
     bool fail_run = false;
+};
+
+// 最大延时
+constexpr auto kMaxDelayUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::duration::max()).count();
+
+// 强制失败, 注入异常和正常返回都要触发退出钩子
+struct RunExit {
+    const MockBackendSpec& spec; // Mock 配置
+    std::size_t attempt;         // run 尝试次数
+
+    ~RunExit() {
+        // 运行 run 后回调
+        if (spec.on_run_exit) {
+            try {
+                spec.on_run_exit(attempt);
+            } catch (...) {
+                // 观察钩子不能覆盖本次推理结果。
+            }
+        }
+    }
 };
 
 /**
@@ -35,6 +59,14 @@ Status ParseOptions(const ModelConfig& config, MockOptions& out) {
                 return Status::InvalidArgument("MockBackend: num_outputs must be an integer in [1, 64]");
             }
             options.num_outputs = count;
+        } else if (key == "delay_us") {
+            std::uint64_t delay = 0;
+            const char* end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, delay);
+            if (result.ec != std::errc{} || result.ptr != end || delay > static_cast<std::uint64_t>(kMaxDelayUs)) {
+                return Status::InvalidArgument("MockBackend: delay_us must be an integer in [0, infinity)");
+            }
+            options.delay_us = delay;
         } else if (key == "fail_run") {
             if (value == "true") {
                 options.fail_run = true;
@@ -154,6 +186,13 @@ Status MockBackend::Load(const ModelConfig& config) {
         if (!st.ok()) {
             return st;
         }
+        // 所有配置校验成功后才替换旧模型和计数
+        const auto delay = options.delay_us.value_or(spec_.run_delay_us);
+        if (delay > static_cast<std::uint64_t>(kMaxDelayUs)) {
+            return Status::InvalidArgument("MockBackend: invalid run_delay_us");
+        }
+        run_delay_us_ = delay;
+        attempt_count_ = 0;
         input_descs_ = std::move(new_inputs);
         output_descs_ = std::move(new_outputs);
         model_sha256_ = std::move(actual_sha256);
@@ -173,6 +212,8 @@ void MockBackend::Reset() noexcept {
     output_descs_.clear();
     model_sha256_.clear();
     fail_run_ = false;
+    run_delay_us_ = 0;
+    attempt_count_ = 0;
     run_count_ = 0;
     loaded_ = false;
 }
@@ -218,6 +259,20 @@ Status MockBackend::Run(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
             const auto* bytes = static_cast<const unsigned char*>(tensor.RawData());
             seed = (seed * 31u + bytes[0]) % 1000u;
         }
+        // run_count_ <= attempt_count_
+        if (attempt_count_ == std::numeric_limits<std::size_t>::max()) {
+            return Status::RuntimeError("MockBackend: attempt count overflow");
+        }
+        const auto attempt = ++attempt_count_;
+        const RunExit exit{ spec_, attempt };
+        // run 前回调
+        if (spec_.on_run_enter) {
+            spec_.on_run_enter(attempt);
+        }
+        // 模拟耗时
+        if (run_delay_us_ != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(run_delay_us_));
+        }
         if (!spec_.forced_run_status.ok()) {
             auto st = spec_.forced_run_status;
             outputs.clear();
@@ -228,8 +283,13 @@ Status MockBackend::Run(const std::vector<Tensor>& inputs, std::vector<Tensor>& 
             outputs.clear();
             return st;
         }
-        if (run_count_ == std::numeric_limits<std::size_t>::max()) {
-            return Status::RuntimeError("MockBackend: run count overflow");
+        // 模拟部分 run 失败
+        if (spec_.fault_injector) {
+            auto status = spec_.fault_injector(attempt);
+            if (!status.ok()) {
+                outputs.clear();
+                return status;
+            }
         }
         std::vector<Tensor> temporary;
         temporary.reserve(output_descs_.size());

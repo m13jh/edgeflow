@@ -84,20 +84,27 @@ public:
     bool Cancel() noexcept;
     // 无锁查询是否已取消
     bool IsCancelled() const noexcept;
-    // 注册一次性取消回调, 若已取消则在锁外立即执行
-    void RegisterCallback(std::function<void()> cb);
+    using Wakeup = std::function<void()>;
+    void RegisterWakeup(const std::shared_ptr<Wakeup>& wakeup) const;
 
 private:
     struct State {
         std::atomic<bool> cancelled{ false };         // 取消标志位
         std::mutex mutex;                             // 保护 callbacks 注册与取消瞬间的竞态
-        std::vector<std::function<void()>> callbacks; // 一次性唤醒回调列表
+        std::vector<std::weak_ptr<Wakeup>> listeners; // 弱引用唤醒器, 调度器析构后自动失效
     };
     explicit CancelToken(std::shared_ptr<State> state) noexcept
         : state_(std::move(state)) {}
 
     std::shared_ptr<State> state_;
 };
+
+namespace detail {
+
+struct Completion;
+struct SchedulerState;
+
+} // namespace detail
 
 struct InferenceRequest {
     std::uint64_t request_id = 0;                       // 全局唯一请求 ID, 可由调度器入口分配
@@ -125,6 +132,10 @@ struct InferenceRequest {
     bool IsCancelled() const noexcept;
     // 业务字段校验, 留给调度器入口调用, BoundedQueue::Push 不调用以方便单测构造空帧
     Status Validate() const;
+
+private:
+    friend struct detail::SchedulerState;
+    std::shared_ptr<detail::Completion> completion_;
 };
 
 struct InferenceOutput {

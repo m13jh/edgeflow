@@ -31,14 +31,14 @@ std::atomic<int> g_failures{ 0 };
 std::mutex g_log_mutex;
 
 // 线程安全轻量断言宏: Release 模式下也不会被 NDEBUG 屏蔽
-#define CHECK(expr)                                                   \
-    do {                                                              \
-        if (!(expr)) {                                                \
-            std::lock_guard<std::mutex> log_lock(g_log_mutex);        \
-            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__     \
-                      << "  CHECK(" #expr ") failed\n";               \
-            g_failures.fetch_add(1, std::memory_order_relaxed);       \
-        }                                                             \
+#define CHECK(expr)                                               \
+    do {                                                          \
+        if (!(expr)) {                                            \
+            std::lock_guard<std::mutex> log_lock(g_log_mutex);    \
+            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ \
+                      << "  CHECK(" #expr ") failed\n";           \
+            g_failures.fetch_add(1, std::memory_order_relaxed);   \
+        }                                                         \
     } while (0)
 
 // 编译期校验核心契约类型的 move-only 与 noexcept 移动语义
@@ -201,14 +201,17 @@ void TestRequestContractAndStateMachine() {
         CHECK(t.QueueWaitMs() == 0.0);
     }
 
-    // 1.4 CancelToken 默认空令牌、回调、异常隔离及多线程幂等取消
+    // 1.4 CancelToken 默认空令牌、弱引用唤醒器、去重、失效隔离、异常隔离及多线程幂等取消
     {
         CancelToken empty;
         CHECK(!empty.Valid());
         CHECK(!empty.IsCancelled());
         CHECK(!empty.Cancel());
         int empty_cb_hits = 0;
-        empty.RegisterCallback([&]() { ++empty_cb_hits; });
+        auto empty_wakeup = std::make_shared<CancelToken::Wakeup>([&]() {
+            ++empty_cb_hits;
+        });
+        empty.RegisterWakeup(empty_wakeup);
         CHECK(empty_cb_hits == 0);
 
         CancelToken token = CancelToken::Create();
@@ -218,16 +221,30 @@ void TestRequestContractAndStateMachine() {
 
         int cb1_hits = 0;
         int cb2_hits = 0;
-        token.RegisterCallback([&]() {
+        int expired_hits = 0;
+        auto cb1 = std::make_shared<CancelToken::Wakeup>([&]() {
             ++cb1_hits;
             throw std::runtime_error("callback failure must be swallowed");
         });
-        alias.RegisterCallback([&]() { ++cb2_hits; });
+        auto cb2 = std::make_shared<CancelToken::Wakeup>([&]() {
+            ++cb2_hits;
+        });
+        {
+            auto temp = std::make_shared<CancelToken::Wakeup>([&]() {
+                ++expired_hits;
+            });
+            token.RegisterWakeup(temp);
+        }
+        token.RegisterWakeup(cb1);
+        // 同一唤醒器重复注册应去重，仅触发一次
+        token.RegisterWakeup(cb1);
+        alias.RegisterWakeup(cb2);
 
         CHECK(token.Cancel());
         CHECK(token.IsCancelled() && alias.IsCancelled());
         CHECK(cb1_hits == 1);
         CHECK(cb2_hits == 1);
+        CHECK(expired_hits == 0);
 
         // 重复 Cancel 幂等且不重复触发回调
         CHECK(!alias.Cancel());
@@ -236,14 +253,20 @@ void TestRequestContractAndStateMachine() {
 
         // 取消后注册的回调立刻同步触发
         int late_cb_hits = 0;
-        token.RegisterCallback([&]() { ++late_cb_hits; });
+        auto late_cb = std::make_shared<CancelToken::Wakeup>([&]() {
+            ++late_cb_hits;
+        });
+        token.RegisterWakeup(late_cb);
         CHECK(late_cb_hits == 1);
 
         // 8 线程并发 Cancel: 恰好只有 1 个线程拿到 true
         CancelToken race_token = CancelToken::Create();
         std::atomic<int> first_cancel_wins{ 0 };
         std::atomic<int> race_cb_hits{ 0 };
-        race_token.RegisterCallback([&]() { race_cb_hits.fetch_add(1, std::memory_order_relaxed); });
+        auto race_cb = std::make_shared<CancelToken::Wakeup>([&]() {
+            race_cb_hits.fetch_add(1, std::memory_order_relaxed);
+        });
+        race_token.RegisterWakeup(race_cb);
 
         std::vector<std::thread> threads;
         threads.reserve(8);
@@ -400,9 +423,15 @@ void TestPriorityAndSamePriorityFifo() {
 
     const std::vector<std::uint64_t> expected_order = {
         40, 41, 42, // Critical FIFO
-        30, 31, 32, // High FIFO
-        20, 21, 22, // Normal FIFO
-        10, 11, 12, // Low FIFO
+        30,
+        31,
+        32, // High FIFO
+        20,
+        21,
+        22, // Normal FIFO
+        10,
+        11,
+        12, // Low FIFO
     };
 
     std::vector<std::uint64_t> actual_order;
@@ -667,7 +696,7 @@ void TestExpirationCancellationPurgeAndAbort() {
 
         const auto t0 = clock.Now();
         CancelToken tok2 = CancelToken::Create();
-        CHECK(q->Push(MakeRequest(1, RequestPriority::High, t0 + 50ms)).ok());       // 将过期
+        CHECK(q->Push(MakeRequest(1, RequestPriority::High, t0 + 50ms)).ok());        // 将过期
         CHECK(q->Push(MakeRequest(2, RequestPriority::High, t0 + 500ms, tok2)).ok()); // 将取消
         CHECK(q->Push(MakeRequest(3, RequestPriority::Normal, t0 + 500ms)).ok());     // 有效
         CHECK(q->Push(MakeRequest(4, RequestPriority::Normal, t0 + 50ms)).ok());      // 将过期

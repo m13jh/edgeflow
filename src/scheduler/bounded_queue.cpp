@@ -127,6 +127,7 @@ Status BoundedQueue::Push(InferenceRequest&& request, std::optional<SteadyTimePo
             EvictOldestLocked(dropped);
         }
         // 7. 填充新节点
+        const bool has_deadline = request.HasDeadline();
         request.timings.enqueue_time = now;
         incoming.front().seq = ++next_seq_;
         incoming.front().request = std::move(request);
@@ -138,6 +139,9 @@ Status BoundedQueue::Push(InferenceRequest&& request, std::optional<SteadyTimePo
         stats_.peak_size = std::max(stats_.peak_size, stats_.current_size);
         lock.unlock();
         not_empty_.notify_one();
+        if (has_deadline) {
+            inactive_changed_.notify_one();
+        }
         if (dropped.size() > 1) {
             // 本次 Push() 自己还会占用一个空位, 所以 dropped.size() > 1 才表示
             // 本次 Push 之后还有空位, 唤醒生产者
@@ -161,6 +165,9 @@ Status BoundedQueue::Pop(InferenceRequest& out, std::optional<SteadyTimePoint> w
                 // 2. 取出第一个元素
                 auto& front = bucket.front();
                 --stats_.current_size;
+                if (stats_.closed && stats_.current_size == 0) {
+                    inactive_changed_.notify_all();
+                }
                 // 3. 检查某个请求是否已经失效, 失效则放在失效链表里面
                 if (const auto reason = InactiveLocked(front.request, now)) {
                     front.reason = *reason;
@@ -214,9 +221,35 @@ std::size_t BoundedQueue::PurgeInactive() {
     if (count != 0) {
         // 执行回调
         not_full_.notify_all();
+        inactive_changed_.notify_all();
         FlushDropped(dropped);
     }
     return count;
+}
+
+bool BoundedQueue::WaitAndPurgeInactive() {
+    Bucket dropped;
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (dropped.empty()) {
+        const auto now = Now(lock);
+        if (stats_.closed && stats_.current_size == 0) {
+            return false;
+        }
+        const auto next = PurgeInactiveLocked(now, dropped);
+        if (dropped.empty()) {
+            Wait(inactive_changed_, lock, next);
+        }
+    }
+    lock.unlock();
+    not_full_.notify_all();
+    FlushDropped(dropped);
+    return true;
+}
+
+void BoundedQueue::NotifyCancellation() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    inactive_changed_.notify_all();
+    not_full_.notify_all();
 }
 
 // 关闭队列, 允许已有请求继续执行
@@ -227,6 +260,7 @@ void BoundedQueue::Close() {
     }
     not_full_.notify_all();
     not_empty_.notify_all();
+    inactive_changed_.notify_all();
 }
 
 // 关闭队列, 丢弃所有尚未出队的请求
@@ -243,6 +277,7 @@ void BoundedQueue::Abort() {
     }
     not_full_.notify_all();
     not_empty_.notify_all();
+    inactive_changed_.notify_all();
     FlushDropped(dropped);
 }
 
@@ -302,7 +337,8 @@ std::optional<DropReason> BoundedQueue::InactiveLocked(const InferenceRequest& r
 }
 
 // 持锁遍历所有优先级桶, 批量清理失效请求
-void BoundedQueue::PurgeInactiveLocked(SteadyTimePoint now, Bucket& dropped) {
+std::optional<SteadyTimePoint> BoundedQueue::PurgeInactiveLocked(SteadyTimePoint now, Bucket& dropped) {
+    std::optional<SteadyTimePoint> next;
     for (auto& bucket : buckets_) {
         for (auto it = bucket.begin(); it != bucket.end();) {
             // 先移走, 再判断是否失效
@@ -312,10 +348,14 @@ void BoundedQueue::PurgeInactiveLocked(SteadyTimePoint now, Bucket& dropped) {
                 current->reason = *reason;
                 dropped.splice(dropped.end(), bucket, current);
                 --stats_.current_size;
+            } else if (current->request.deadline && (!next || *current->request.deadline < *next)) {
+                next = current->request.deadline;
             }
         }
     }
+    return next;
 }
+
 // 持锁计算下一次唤醒生产者的时间
 std::optional<SteadyTimePoint> BoundedQueue::NextWakeLocked(
     const InferenceRequest& request,      // 当前正在等待入队的请求

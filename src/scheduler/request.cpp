@@ -112,28 +112,27 @@ bool CancelToken::Cancel() noexcept {
     if (!state_) {
         return false;
     }
-    std::vector<std::function<void()>> pending_callbacks;
-    bool first_cancel = false;
+    std::vector<std::weak_ptr<Wakeup>> listeners;
     {
         // 先加锁 -> 置位 -> swap 取出回调 -> 解锁, 避免持锁执行回调引发死锁
         std::lock_guard<std::mutex> lock(state_->mutex);
         // 将原子变量设置为新值, 同时返回修改之前的旧值
-        first_cancel = !state_->cancelled.exchange(true, std::memory_order_acq_rel);
-        if (first_cancel) {
-            pending_callbacks.swap(state_->callbacks);
+        if (state_->cancelled.exchange(true, std::memory_order_acq_rel)) {
+            return false;
         }
+        listeners.swap(state_->listeners);
     }
     // 在锁外执行所有一次性唤醒回调
-    for (auto& cb : pending_callbacks) {
-        if (cb) {
+    for (const auto& weak : listeners) {
+        if (auto wakeup = weak.lock()) {
             try {
-                cb();
+                (*wakeup)();
             } catch (...) {
-                // Cancel() 承诺 noexcept, 吞掉回调异常防止 std::terminate
+                // 一个监听器异常不能阻止其他队列被唤醒。
             }
         }
     }
-    return first_cancel;
+    return true;
 }
 
 // 无锁查询是否已取消
@@ -141,9 +140,8 @@ bool CancelToken::IsCancelled() const noexcept {
     return state_ && state_->cancelled.load(std::memory_order_acquire);
 }
 
-// 注册一次性取消回调, 若已取消则在锁外立即执行
-void CancelToken::RegisterCallback(std::function<void()> cb) {
-    if (!state_ || !cb) {
+void CancelToken::RegisterWakeup(const std::shared_ptr<Wakeup>& wakeup) const {
+    if (!state_ || !wakeup || !*wakeup) {
         return;
     }
     bool already_cancelled = false;
@@ -152,11 +150,26 @@ void CancelToken::RegisterCallback(std::function<void()> cb) {
         if (state_->cancelled.load(std::memory_order_acquire)) {
             already_cancelled = true;
         } else {
-            state_->callbacks.push_back(std::move(cb));
+            // 顺手清理已过期项，并对同一 wakeup 去重（防 Reject 重试重复挂载）
+            auto& list = state_->listeners;
+            bool exists = false;
+            for (auto it = list.begin(); it != list.end();) {
+                if (it->expired()) {
+                    it = list.erase(it);
+                    continue;
+                }
+                if (!it->owner_before(wakeup) && !wakeup.owner_before(*it)) {
+                    exists = true;
+                }
+                ++it;
+            }
+            if (!exists) {
+                list.emplace_back(wakeup);
+            }
         }
     }
-    if (already_cancelled) {
-        cb();
+    if (already_cancelled && *wakeup) {
+        (*wakeup)();
     }
 }
 

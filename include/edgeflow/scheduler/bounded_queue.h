@@ -83,6 +83,8 @@ public:
     std::size_t PurgeInactive();
     void Close(); // 关闭, 剩下的任务继续执行
     void Abort(); // 强制清空队列, 剩下的任务直接通知失败
+    bool WaitAndPurgeInactive();
+    void NotifyCancellation();
     // 队列状态
     BoundedQueueStats Stats() const noexcept;
     // 队列大小
@@ -112,7 +114,7 @@ private:
     // 持锁检查某个请求是否已经失效
     std::optional<DropReason> InactiveLocked(const InferenceRequest& request, SteadyTimePoint now);
     // 持锁遍历所有优先级桶, 批量清理失效请求
-    void PurgeInactiveLocked(SteadyTimePoint now, Bucket& dropped);
+    std::optional<SteadyTimePoint> PurgeInactiveLocked(SteadyTimePoint now, Bucket& dropped);
     // 持锁计算下一次唤醒生产者的时间
     std::optional<SteadyTimePoint> NextWakeLocked(const InferenceRequest& request, std::optional<SteadyTimePoint> limit, SteadyTimePoint now) const;
     // 淘汰最老请求
@@ -129,6 +131,7 @@ private:
     std::array<Bucket, kPriorityCount> buckets_; // 优先级桶
     std::uint64_t next_seq_ = 0;                 // 全局唯一请求序号
     BoundedQueueStats stats_;                    // 队列状态
+    std::condition_variable inactive_changed_;
 };
 
 } // namespace edgeflow

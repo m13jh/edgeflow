@@ -50,6 +50,7 @@ add_library(edgeflow_core STATIC
     src/core/buffer_pool.cpp
     src/scheduler/request.cpp
     src/scheduler/bounded_queue.cpp
+    src/scheduler/scheduler.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -269,6 +270,21 @@ add_test(
     NAME edgeflow_scheduler_queue_tests
     COMMAND edgeflow_scheduler_queue_tests
 )
+set_tests_properties(edgeflow_scheduler_queue_tests PROPERTIES TIMEOUT 120)
+
+add_executable(edgeflow_scheduler_tests
+    tests/unit/test_scheduler.cpp
+)
+
+target_link_libraries(edgeflow_scheduler_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_scheduler_tests
+    COMMAND edgeflow_scheduler_tests
+)
+set_tests_properties(edgeflow_scheduler_tests PROPERTIES TIMEOUT 120)
 
 add_executable(edgeflow_dma_buf_tests
     tests/hardware/test_dma_buf.cpp

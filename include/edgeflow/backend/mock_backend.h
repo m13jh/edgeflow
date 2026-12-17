@@ -1,7 +1,10 @@
 #pragma once
 
 #include "edgeflow/backend/inference_backend.h"
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace edgeflow {
@@ -15,10 +18,14 @@ struct MockBackendSpec {
     std::vector<TensorDesc> output_descs{
         { "output", { 1, 1001 }, DataType::Float32, TensorFormat::Undefined }
     };
-    bool check_model_file_exists = false;     // 是否检查模型文件存在
-    std::string simulated_model_sha256 = "";  // 纯内存虚拟模型的模拟 SHA-256, 为空时默认对 model_path 计算
-    Status forced_load_status = Status::Ok(); // 强制的加载状态
-    Status forced_run_status = Status::Ok();
+    bool check_model_file_exists = false;              // 是否检查模型文件存在
+    std::string simulated_model_sha256 = "";           // 纯内存虚拟模型的模拟 SHA-256, 为空时默认对 model_path 计算
+    Status forced_load_status = Status::Ok();          // 强制的加载状态
+    Status forced_run_status = Status::Ok();           // 强制的运行状态
+    std::uint64_t run_delay_us = 0;                    // 模拟运行延迟 (微秒 us)
+    std::function<Status(std::size_t)> fault_injector; // 按次故障注入回调 (attempt 从 1 开始)
+    std::function<void(std::size_t)> on_run_enter;     // run 前回调 (attempt 从 1 开始)
+    std::function<void(std::size_t)> on_run_exit;      // run 后回调 (attempt 从 1 开始)
 };
 
 class MockBackend final : public IInferenceBackend {
@@ -49,7 +56,12 @@ public:
      * 成功运行次数
      */
     std::size_t run_count() const noexcept {
-        return run_count_;
+        return run_count_.load();
+    }
+
+    // 可跨线程查询尝试次数
+    std::size_t attempt_count() const noexcept {
+        return attempt_count_.load();
     }
 
     /**
@@ -63,7 +75,9 @@ private:
     MockBackendSpec spec_;
     bool loaded_ = false;
     bool fail_run_ = false;
-    std::size_t run_count_ = 0;
+    std::uint64_t run_delay_us_ = 0;              // 模拟运行延时
+    std::atomic<std::size_t> attempt_count_{ 0 }; // 尝试运行数
+    std::atomic<std::size_t> run_count_{ 0 };     // 成功运行数
     std::vector<TensorDesc> input_descs_;
     std::vector<TensorDesc> output_descs_;
     std::string model_sha256_;
