@@ -2,7 +2,11 @@
 
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/status.h"
+#include <atomic>
 #include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +44,32 @@ enum class RknnOutputMode {
     Native, // 原生输出
 };
 
+// 上下文模式
+enum class RknnContextMode {
+    DupContext = 0, // 同组共享权重
+    DualInit,       // 每核独立初始化
+};
+
+// 熔断器
+class RknnCircuitBreaker final {
+public:
+    bool IsOpen() const noexcept {
+        return open_.load(std::memory_order_acquire);
+    }
+    bool Trip(std::string reason);
+    std::string Reason() const;
+    std::uint64_t TripCount() const noexcept {
+        return IsOpen() ? 1 : 0;
+    }
+    void SetOnTrip(std::function<void(const std::string&)> callback);
+
+private:
+    std::atomic<bool> open_{ false };                  // 是否打开
+    mutable std::mutex mutex_;                         // 互斥锁
+    std::string reason_;                               // 熔断原因
+    std::function<void(const std::string&)> callback_; // 熔断回调
+};
+
 class RknnContext final { // final 表示这个类不能被继承
 public:
     RknnContext() noexcept;
@@ -50,8 +80,40 @@ public:
     RknnContext& operator=(RknnContext&& other) noexcept;
     Status LoadFromFile(const std::string& model_path, std::string_view expected_sha256 = "", bool compute_sha256 = false, RknnOutputMode mode = RknnOutputMode::Float);
 
+    // 批量加载保证所有 dup 先于属性查询和绑核
+    static Status LoadGroup(
+        const std::string& model_path,
+        std::size_t count,
+        RknnContextMode mode,
+        std::vector<RknnContext>& out,
+        std::string_view expected_sha256 = "",
+        bool compute_sha256 = false,
+        RknnOutputMode output_mode = RknnOutputMode::Float,
+        std::uint32_t run_timeout_ms = 1500,
+        std::shared_ptr<RknnCircuitBreaker> shared_breaker = nullptr
+    );
+
+    // 同一个上下文只供一个线程使用, DupFrom 不能与绑核, 推理或 Reset 并发
+    static Status DupFrom(const RknnContext& primary, RknnContext& out);
+
     const std::vector<TensorDesc>& OutputDescs() const noexcept {
         return output_descs_;
+    }
+
+    bool IsDup() const noexcept {
+        return is_dup_;
+    }
+
+    bool CanDup() const noexcept {
+        return can_dup_;
+    }
+
+    void SetRunTimeoutMs(std::uint32_t timeout) noexcept {
+        run_timeout_ms_ = timeout;
+    }
+
+    std::shared_ptr<RknnCircuitBreaker> circuit_breaker() const noexcept {
+        return breaker_;
     }
 
     std::size_t BindingCount() const noexcept {
@@ -94,6 +156,18 @@ public:
     }
 
 private:
+    // 子上下文也持有主句柄, 防止外部按正序释放
+    struct PrimaryHandle;
+    std::shared_ptr<PrimaryHandle> primary_owner_; // DupContext 复制出来的子上下文, 都会共享主上下文, 引用计数 +1
+    bool is_dup_ = false;
+    bool can_dup_ = false;
+    std::uint32_t run_timeout_ms_ = 1500;
+    std::shared_ptr<RknnCircuitBreaker> breaker_;
+
+    // 封装底层 rknn_dup_context 调用
+    Status DuplicateHandle(const RknnContext& primary);
+    // 从主上下文拷贝模型元数据
+    void CopyMetadata(const RknnContext& primary);
     struct InputBinding;
     Status BindInput(const Tensor& src);
 

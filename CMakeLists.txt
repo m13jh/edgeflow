@@ -369,6 +369,21 @@ if (EDGEFLOW_WITH_RGA)
 endif()
 
 if (EDGEFLOW_WITH_RKNN AND EDGEFLOW_WITH_RGA)
+    # 双核调度验收只链接板端目标，离线核心保持无 SDK 依赖
+    add_executable(edgeflow_scheduler_rknn_tests
+        tests/hardware/test_scheduler_rknn.cpp
+    )
+    add_test(
+        NAME edgeflow_scheduler_rknn_tests
+        COMMAND edgeflow_scheduler_rknn_tests
+    )
+    set_tests_properties(edgeflow_scheduler_rknn_tests
+        PROPERTIES
+            SKIP_RETURN_CODE 77
+            RUN_SERIAL TRUE
+            TIMEOUT 180
+    )
+
     add_executable(edgeflow_step5_tests
         tests/hardware/test_step5.cpp
     )
@@ -377,7 +392,7 @@ if (EDGEFLOW_WITH_RKNN AND EDGEFLOW_WITH_RGA)
         benchmarks/step5_ab.cpp
     )
 
-    foreach(target IN ITEMS edgeflow_step5_tests step5_ab)
+    foreach(target IN ITEMS edgeflow_step5_tests step5_ab edgeflow_scheduler_rknn_tests)
         target_compile_definitions(${target}
             PRIVATE
                 STEP5_YOLO="${CMAKE_CURRENT_SOURCE_DIR}/models/yolov8n.rknn"

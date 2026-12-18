@@ -7,13 +7,19 @@
 #include "edgeflow/core/status.h"
 #include "edgeflow/core/system_probe.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
+#include <malloc.h>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -525,12 +531,183 @@ void TestRknnBackendMobileNetInference() {
     CHECK(backend.model_sha256().empty());
 }
 
+// 参数和共享熔断器测试不访问 NPU
+using namespace edgeflow;
+
+void TestRknnPoolOptionsValidation() {
+    RknnPoolConfig cfg;
+    cfg.model_config.model_path = "/missing.rknn";
+    RknnBackendPool pool;
+    RknnBackend backend;
+    for (const auto* value : { "", "-1", " 1", "1x", "4294967296", "+1" }) {
+        cfg.model_config.backend_options = { { "run_timeout_ms", value } };
+        CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::InvalidArgument);
+        CHECK(backend.Load(cfg.model_config).code() == ErrorCode::InvalidArgument);
+    }
+    cfg.model_config.backend_options = { { "context_mode", "bad" } };
+    CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::InvalidArgument);
+    cfg.model_config.backend_options = { { "core_mask", "core1" } };
+    CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::InvalidArgument);
+    cfg.model_config.backend_options = { { "run_timeout_ms", "0" }, { "context_mode", "dual_init" } };
+    cfg.core_masks.clear();
+    CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::InvalidArgument);
+    cfg.core_masks = { "0", "no" };
+    CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::InvalidArgument);
+    cfg.core_masks = { "2", "0_1_2", "core0", "core1" };
+    CHECK(RknnBackend::CreatePool(cfg, pool).code() == ErrorCode::NotFound);
+    std::vector<RknnContext> group;
+    CHECK(!RknnContext::LoadGroup(cfg.model_config.model_path, 0, RknnContextMode::DupContext, group).ok());
+    RknnContext empty, child;
+    CHECK(!RknnContext::DupFrom(empty, child).ok());
+    RknnCircuitBreaker breaker;
+    std::atomic<int> calls{ 0 };
+    breaker.SetOnTrip([&](const std::string& reason) {
+        if (breaker.Reason() == reason && !breaker.Trip("again")) {
+            ++calls;
+        }
+    });
+    std::thread a([&] {
+        breaker.Trip("A");
+    });
+    std::thread b([&] {
+        breaker.Trip("B");
+    });
+    a.join();
+    b.join();
+    CHECK(breaker.IsOpen() && calls == 1 && breaker.TripCount() == 1);
+}
+
+// 实际硬件异常立即停止，禁止继续灌入其他测试
+void RequireOk(const Status& status) {
+    if (!status.ok()) {
+        throw std::runtime_error(status.message());
+    }
+}
+
+std::vector<Tensor> MobileInput(unsigned char value) {
+    std::vector<Tensor> inputs(1);
+    RequireOk(Tensor::Allocate({ "input", { 1, 224, 224, 3 }, DataType::UInt8, TensorFormat::NHWC }, inputs.front()));
+    std::memset(inputs.front().RawMutableData(), value, inputs.front().SizeBytes());
+    return inputs;
+}
+
+ProcessSample Snapshot() {
+    ProcessSample sample;
+    RequireOk(ProcessProbe::CollectSelf(sample));
+    return sample;
+}
+
+void TestRknnDupIronLaws() {
+    const auto before = Snapshot();
+    RknnContext primary, child, other;
+    const auto path = SystemProbe::kDefaultModelPath;
+    RequireOk(primary.LoadFromFile(path));
+    CHECK(primary.CanDup());
+    RequireOk(RknnContext::DupFrom(primary, child));
+    CHECK(child.IsDup() && !child.CanDup() && child.circuit_breaker() == primary.circuit_breaker());
+    CHECK(!RknnContext::DupFrom(child, other).ok());
+    RequireOk(primary.SetCoreMask("core0"));
+    CHECK(!primary.CanDup() && !RknnContext::DupFrom(primary, other).ok());
+    primary.Reset();
+    child.Reset();
+    RequireOk(primary.LoadFromFile(path));
+    std::vector<Tensor> results;
+    RequireOk(primary.RunTensors(MobileInput(42), results));
+    CHECK(!primary.CanDup() && !RknnContext::DupFrom(primary, other).ok());
+    primary.Reset();
+    CHECK(Snapshot().open_fds == before.open_fds);
+}
+
+using Bytes = std::vector<unsigned char>;
+
+Bytes InferBytes(RknnContext& ctx, const std::vector<Tensor>& inputs) {
+    std::vector<Tensor> outputs;
+    RequireOk(ctx.RunTensors(inputs, outputs));
+    if (outputs.size() != 1 || !outputs.front().RawData()) {
+        throw std::runtime_error("invalid MobileNet output");
+    }
+    const auto* data = static_cast<const unsigned char*>(outputs.front().RawData());
+    return { data, data + outputs.front().SizeBytes() };
+}
+
+// 独立参考先退出，组建完成后才绑核；交替输入验证两个核没有串扰
+void TestRknnLoadGroupDupVsDualInit() {
+    const auto path = SystemProbe::kDefaultModelPath;
+    const std::vector<Tensor> inputs[] = { MobileInput(22), MobileInput(201) };
+    Bytes ref[2];
+    {
+        RknnContext ctx;
+        RequireOk(ctx.LoadFromFile(path, "", false, RknnOutputMode::Native));
+        for (int i : { 0, 1 }) {
+            ref[i] = InferBytes(ctx, inputs[i]);
+        }
+    }
+    CHECK(ref[0] != ref[1]);
+    auto measure = [&](RknnContextMode mode) {
+        std::vector<RknnContext> group;
+        malloc_trim(0);
+        auto before = Snapshot();
+        RequireOk(RknnContext::LoadGroup(path, 2, mode, group, "", true, RknnOutputMode::Native));
+        CHECK(!group[0].CanDup() && !group[1].CanDup() && group[1].IsDup() == (mode == RknnContextMode::DupContext));
+        CHECK(group[0].model_sha256().size() == 64 && group[0].model_sha256() == group[1].model_sha256());
+        CHECK(group[0].circuit_breaker() == group[1].circuit_breaker());
+        RequireOk(group[0].SetCoreMask("core0"));
+        RequireOk(group[1].SetCoreMask("core1"));
+        malloc_trim(0);
+        auto rss = ProcessProbe::ComputeDelta(before, Snapshot()).vm_rss_delta_kib;
+        auto run = [&](int i) {
+            for (int j = 0; j < 12; ++j) {
+                int k = (i + j) % 2;
+                if (InferBytes(group[i], inputs[k]) != ref[k]) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto a = std::async(std::launch::async, run, 0);
+        auto b = std::async(std::launch::async, run, 1);
+        CHECK(a.get());
+        CHECK(b.get());
+        while (!group.empty()) {
+            group.pop_back();
+        }
+        return rss;
+    };
+    const auto dup = measure(RknnContextMode::DupContext);
+    const auto dual = measure(RknnContextMode::DualInit);
+    std::cout << "MobileNet VmRSS delta KiB dup=" << dup << " dual_init=" << dual << '\n';
+    CHECK(dup < dual);
+}
+
+void TestRknnCircuitBreakerSafeTrip() {
+    // 1ms 仅用于自然返回后的用户态判定，不设置内核超时参数
+    RknnPoolConfig cfg;
+    cfg.model_config.model_path = SystemProbe::kDefaultModelPath;
+    cfg.model_config.backend_options = { { "run_timeout_ms", "1" } };
+    RknnBackendPool pool;
+    RequireOk(RknnBackend::CreatePool(cfg, pool));
+    auto in = MobileInput(4);
+    std::vector<Tensor> out;
+    auto result = pool.backends[0]->Run(in, out);
+    if (result.code() != ErrorCode::TimedOut || result.message() != "rknn_run exceeded user timeout") {
+        throw std::runtime_error("expected userspace timeout: " + result.message());
+    }
+    CHECK(pool.circuit_breaker->IsOpen() && pool.circuit_breaker->TripCount() == 1);
+    for (auto& backend : pool.backends) {
+        auto start = std::chrono::steady_clock::now();
+        auto rejected = backend->Run(in, out);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        CHECK(rejected.code() == ErrorCode::Unavailable && elapsed < std::chrono::microseconds(100));
+    }
+}
+
 } // namespace
 
 /**
  * RKNN 后端测试入口：始终运行空状态与错误注入测试；具备板端 NPU 时运行真实模型与推理测试
  */
-int main() {
+int main() try {
+    TestRknnPoolOptionsValidation();
     TestEmptyContextLifecycle();
     TestLoadFromFileErrorPaths();
     TestRknnBackendErrorPaths();
@@ -539,6 +716,12 @@ int main() {
         TestBoardModelLifecycleAndMoveSemantics();
         TestInferenceValidationAndAccuracy();
         TestRknnBackendMobileNetInference();
+        if (g_failures) {
+            return 1;
+        }
+        TestRknnDupIronLaws();
+        TestRknnLoadGroupDupVsDualInit();
+        TestRknnCircuitBreakerSafeTrip();
     } else {
         std::cout << "[SKIP] NPU device or default RKNN model unavailable; "
                      "skipped on-board hardware checks\n";
@@ -549,5 +732,8 @@ int main() {
         return 0;
     }
     std::cerr << "[FAIL] " << g_failures << " check(s) failed\n";
+    return 1;
+} catch (const std::exception& e) {
+    std::cerr << "RKNN test stopped: " << e.what() << '\n';
     return 1;
 }

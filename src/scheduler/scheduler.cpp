@@ -1,11 +1,14 @@
 #include "edgeflow/scheduler/scheduler.h"
+#include "edgeflow/backend/dma_tensor.h"
 #include "edgeflow/backend/tensor.h"
 #include "edgeflow/core/status.h"
 #include "edgeflow/scheduler/bounded_queue.h"
 #include "edgeflow/scheduler/request.h"
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -24,6 +27,7 @@ thread_local const detail::SchedulerState* current_scheduler = nullptr;
 
 struct ExecutionScope {
     const detail::SchedulerState* previous;
+
     explicit ExecutionScope(const detail::SchedulerState* state)
         : previous(std::exchange(current_scheduler, state)) {}
     ~ExecutionScope() {
@@ -115,6 +119,21 @@ struct SchedulerState : std::enable_shared_from_this<SchedulerState> {
     std::vector<Sample> samples;      // 保存最近一段时间的延迟样本
     std::size_t cursor = 0;           // 环形覆盖位置
 
+    // 时钟槽为 0 表示空闲, 分配完成后不再改变数组长度
+    std::shared_ptr<BufferPool> worker_dma_pool;                  // 工作线程共享的 DMA 内存池
+    std::atomic<bool> circuit_open{ false };                      // 熔断器是否打开
+    std::atomic<std::size_t> consecutive_failures{ 0 };           // 连续失败计数器, 达到峰值熔断
+    std::vector<std::atomic<std::int64_t>> worker_infer_start_ns; // 每个工作线程当前正在执行的推理开始时间戳
+    std::condition_variable watchdog_cv;                          // 看门狗线程用的条件变量
+
+    // 后台看门狗线程定时醒来, 调用 Overdue, 发现超过阈值调用 TripCircuitBreaker 熔断
+    void TripCircuitBreaker(std::string reason);
+    bool Overdue() const;
+    void Watchdog();
+    // 工作线程执行推理的入口
+    Status Infer(std::size_t index, InferenceRequest& request, InferenceOutput& output);
+    // 根据单次推理结果更新健康状态
+    void ObserveBackend(const Status& status);
     // 启动调度器
     Status Start();
     // 提交请求
@@ -133,6 +152,13 @@ Status SchedulerState::Start() {
     // 1. 检查配置
     if (config.workers.empty() || config.metrics_window == 0) {
         return Status::InvalidArgument("workers and metrics_window must be nonempty");
+    }
+    const auto timeout = config.circuit_breaker.infer_timeout;
+    if (
+        (config.input_memory_type != MemoryType::Host && config.input_memory_type != MemoryType::DmaBuf) ||
+        timeout.count() < 0 || timeout > std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::nanoseconds::max())
+    ) {
+        return Status::InvalidArgument("invalid worker memory or timeout");
     }
     // 2. 共享请求队列配置, 调度器配置传给 BoundedQueue
     BoundedQueueConfig options;
@@ -181,15 +207,49 @@ Status SchedulerState::Start() {
         } else if (input_desc.dims != desc.dims || input_desc.fmt != desc.fmt || input_desc.name != desc.name) {
             return Status::InvalidArgument("worker input descriptors differ");
         }
-        // 表示当前 Worker 只有一个模型输入
-        inputs[i].resize(1);
-        // 为模型提前分配内存
-        status = Tensor::AllocateUninitialized(desc, inputs[i].front());
+    }
+    // 先完成整组验证, 后分配固定槽位, 避免 Worker 运行时换绑 DMA
+    const auto n = config.workers.size();
+    if (config.input_memory_type == MemoryType::DmaBuf) {
+        const auto bytes = input_desc.ByteSize();
+        if (input_desc.fmt != TensorFormat::NHWC || n > std::numeric_limits<std::size_t>::max() / bytes) {
+            return Status::InvalidArgument("DMA workers require NHWC and valid pool size");
+        }
+        worker_dma_pool = std::move(config.dma_pool);
+        if (worker_dma_pool) {
+            if (!worker_dma_pool->IsInitialized()) {
+                return Status::InvalidArgument("DMA pool not initialized");
+            }
+        } else {
+            BufferPoolConfig pool;
+            pool.backend = BufferBackend::DmaBuf;
+            pool.max_slots = n;
+            pool.max_bytes = bytes * n;
+            pool.dma_heap_path = config.dma_heap_path;
+            pool.map_dma_buf = true;
+            worker_dma_pool = std::make_shared<BufferPool>();
+            status = BufferPool::Create(pool, *worker_dma_pool);
+            if (!status.ok()) {
+                return status;
+            }
+        }
+    }
+    for (auto& slot : inputs) {
+        slot.resize(1);
+        status = worker_dma_pool
+                     ? AcquireDmaTensor(*worker_dma_pool, input_desc, slot.front())
+                     : Tensor::AllocateUninitialized(input_desc, slot.front());
         if (!status.ok()) {
             return status;
         }
     }
-    threads.reserve(config.workers.size() + 1);
+    if (timeout.count()) {
+        worker_infer_start_ns = std::vector<std::atomic<std::int64_t>>(n);
+        for (auto& tick : worker_infer_start_ns) {
+            tick.store(0);
+        }
+    }
+    threads.reserve(n + 2);
     for (std::size_t i = 0; i < config.workers.size(); ++i) {
         // 创建线程, i 为对应线程的下标编号
         threads.emplace_back([self = shared_from_this(), i] {
@@ -204,6 +264,12 @@ Status SchedulerState::Start() {
             // 队列已在锁外逐条调用 OnDrop, 继续等待下一次失效事件
         }
     });
+    if (timeout.count()) {
+        threads.emplace_back([self = shared_from_this()] {
+            ExecutionScope scope(self.get());
+            self->Watchdog();
+        });
+    }
     return Status::Ok();
 }
 
@@ -218,10 +284,11 @@ Status SchedulerState::Submit(InferenceRequest& request, CompletionCallback call
     }
     {
         std::lock_guard<std::mutex> lock(lifecycle_mutex);
-        if (stopping) {
+        // 熔断后不再进入 Push, 包括可能阻塞的提交
+        if (stopping || circuit_open.load(std::memory_order_acquire)) {
             std::lock_guard<std::mutex> stats_lock(metrics_mutex);
             ++counters.rejected;
-            return Status::Unavailable("stopped");
+            return Status::Unavailable(stopping ? "stopped" : "circuit open");
         }
         ++submitting;
     }
@@ -289,6 +356,130 @@ void SchedulerState::RunWorker(std::size_t index) {
     }
 }
 
+// 只有首次熔断者发出告警, 告警和队列回调都可能重入 Shutdown, 不能持锁
+void SchedulerState::TripCircuitBreaker(std::string reason) {
+    {
+        std::lock_guard<std::mutex> lock(metrics_mutex);
+        if (circuit_open.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        counters.circuit_open = true;
+        counters.circuit_reason = std::move(reason);
+    }
+    ExecutionScope scope(this);
+    if (config.circuit_breaker.on_trip) {
+        try {
+            config.circuit_breaker.on_trip(counters.circuit_reason);
+        } catch (...) {
+            // 告警失败也要结束排队请求
+        }
+    }
+    if (config.circuit_breaker.abort_queued_on_trip) {
+        queue->Abort();
+    }
+}
+
+static std::int64_t NowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(SteadyClock::now().time_since_epoch()).count();
+}
+
+bool SchedulerState::Overdue() const {
+    const auto limit = std::chrono::duration_cast<std::chrono::nanoseconds>(config.circuit_breaker.infer_timeout).count();
+    const auto now = NowNs();
+    for (const auto& tick : worker_infer_start_ns) {
+        const auto start = tick.load(std::memory_order_acquire);
+        if (start && now - start >= limit) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// 巡检只阻止新调用, 绝不强杀在途线程或释放它仍持有的资源
+void SchedulerState::Watchdog() {
+    using namespace std::chrono_literals;
+    const auto period = std::clamp(config.circuit_breaker.infer_timeout / 4, 10ms, 250ms);
+    std::unique_lock<std::mutex> lock(lifecycle_mutex);
+    while (!watchdog_cv.wait_for(lock, period, [this] {
+        return stopping || circuit_open.load();
+    })) {
+        if (Overdue()) {
+            lock.unlock();
+            TripCircuitBreaker("in-flight inference timed out");
+            return;
+        }
+    }
+}
+
+void SchedulerState::ObserveBackend(const Status& status) {
+    const auto& opts = config.circuit_breaker;
+    const auto code = status.code();
+    if (code == ErrorCode::RuntimeError || code == ErrorCode::IoError) {
+        if (opts.consecutive_failure_threshold && ++consecutive_failures >= opts.consecutive_failure_threshold) {
+            TripCircuitBreaker("consecutive backend failures");
+        }
+        return;
+    }
+    consecutive_failures.store(0);
+    if (code == ErrorCode::TimedOut) {
+        {
+            std::lock_guard<std::mutex> lock(metrics_mutex);
+            ++counters.backend_timeouts;
+        }
+        if (opts.trip_on_timeout) {
+            TripCircuitBreaker("backend timed out");
+        }
+    } else if (code == ErrorCode::Unavailable && opts.trip_on_unavailable) {
+        TripCircuitBreaker("backend unavailable");
+    }
+}
+
+Status SchedulerState::Infer(std::size_t index, InferenceRequest& request, InferenceOutput& output) {
+    // 巡检间隙也要拦截已滞留的同级核
+    const bool monitor = !worker_infer_start_ns.empty();
+    if (circuit_open.load(std::memory_order_acquire)) {
+        return Status::Unavailable("circuit open");
+    }
+    if (monitor && Overdue()) {
+        TripCircuitBreaker("peer inference timed out");
+        return Status::Unavailable("circuit open");
+    }
+    auto& timings = request.timings;
+    Status result;
+    {
+        // 只在 Run 期间对外公布时间, 异常, 告警或回调均不能留下旧时间戳
+        struct ActiveRun {
+            std::atomic<std::int64_t>* slot;
+
+            ~ActiveRun() {
+                if (slot) {
+                    slot->store(0, std::memory_order_release);
+                }
+            }
+        } active{ monitor ? &worker_infer_start_ns[index] : nullptr };
+        const auto start = SteadyClock::now();
+        if (active.slot) {
+            active.slot->store(std::chrono::duration_cast<std::chrono::nanoseconds>(start.time_since_epoch()).count(), std::memory_order_release);
+            if (circuit_open.load(std::memory_order_acquire)) {
+                return Status::Unavailable("circuit open");
+            }
+        }
+        timings.infer_start_time = start;
+        try {
+            result = config.workers[index].backend->Run(inputs[index], output.raw_tensors);
+        } catch (...) {
+            result = Status::RuntimeError("backend error");
+        }
+        timings.infer_end_time = SteadyClock::now();
+    }
+    if (monitor && result.ok() && *timings.infer_end_time - *timings.infer_start_time >= config.circuit_breaker.infer_timeout) {
+        result = Status::TimedOut("inference elapsed timeout");
+        TripCircuitBreaker("inference elapsed timeout");
+    }
+    ObserveBackend(result);
+    return result;
+}
+
 void SchedulerState::Execute(std::size_t index, InferenceRequest& request) {
     auto& worker = config.workers[index];
     auto& timings = request.timings;
@@ -297,14 +488,22 @@ void SchedulerState::Execute(std::size_t index, InferenceRequest& request) {
     try {
         LetterboxInfo info;
         timings.preprocess_start_time = SteadyClock::now();
-        status = worker.preprocessor->Run(request.frame, request.preprocess_config, inputs[index].front(), &info);
+        // 即使预处理抛异常, 也在离开预处理阶段时归还摄像头帧
+        {
+            struct ReleaseFrame {
+                Frame& frame;
+
+                ~ReleaseFrame() {
+                    frame = Frame{};
+                }
+            } release{ request.frame };
+            status = worker.preprocessor->Run(request.frame, request.preprocess_config, inputs[index].front(), &info);
+        }
         timings.preprocess_end_time = SteadyClock::now();
         if (status.ok()) {
             output.letterbox_info = info;
             if (!request.IsCancelled()) {
-                timings.infer_start_time = SteadyClock::now();
-                status = worker.backend->Run(inputs[index], output.raw_tensors);
-                timings.infer_end_time = SteadyClock::now();
+                status = Infer(index, request, output);
             }
         }
     } catch (const std::bad_alloc&) {
@@ -333,8 +532,14 @@ void SchedulerState::OnDrop(InferenceRequest& request, DropReason reason) {
     case DropReason::Expired:
         Finish(request, RequestState::TimedOut, Status::TimedOut("expired"));
         break;
-    case DropReason::Cancelled:
+    // 区分硬件不可用和正常关停
     case DropReason::QueueClosed:
+        if (circuit_open.load(std::memory_order_acquire)) {
+            Finish(request, RequestState::Failed, Status::Unavailable("circuit open"));
+            break;
+        }
+        [[fallthrough]];
+    case DropReason::Cancelled:
         Finish(request, RequestState::Cancelled, Status::Cancelled("cancelled"));
         break;
     case DropReason::Evicted:
@@ -430,6 +635,7 @@ void SchedulerState::Shutdown(ShutdownMode mode) noexcept {
         initiate = !stopping;
         stopping = true;
     }
+    watchdog_cv.notify_all();
     if (initiate) {
         ExecutionScope scope(this);
         if (mode == ShutdownMode::Drain) {
@@ -467,6 +673,7 @@ void SchedulerState::JoinAndRelease() noexcept {
     while (!config.workers.empty()) {
         config.workers.pop_back();
     }
+    worker_dma_pool.reset();
 }
 
 } // namespace detail
@@ -534,6 +741,10 @@ std::future<InferenceOutput> InferenceScheduler::SubmitFuture(InferenceRequest&&
     failure.timings.finish_time = SteadyClock::now();
     promise->set_value(std::move(failure));
     return future;
+}
+
+bool InferenceScheduler::IsCircuitOpen() const noexcept {
+    return state_->circuit_open.load(std::memory_order_acquire);
 }
 
 // 获得元数据

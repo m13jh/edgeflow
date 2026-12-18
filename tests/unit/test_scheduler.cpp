@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -629,6 +630,282 @@ void TestRepeatedLifecycle() {
 #endif
 }
 
+// 后端错误与预处理错误分别注入，验证熔断只通知一次且不改变状态机
+void TestCircuitBreakerOnBackendErrors() {
+    for (auto error : { Status::TimedOut("timeout"), Status::Unavailable("device") }) {
+        Gate gate;
+        auto spec = gate.BlockingSpec();
+        spec.forced_run_status = error;
+        SchedulerConfig config;
+        config.workers.push_back(Worker(std::move(spec)));
+        std::atomic<int> notices{ 0 };
+        Scheduler scheduler;
+        config.circuit_breaker.on_trip = [&](const std::string& reason) {
+            CHECK(!reason.empty() && scheduler->Metrics().circuit_reason == reason);
+            ++notices;
+            throw std::runtime_error("notification");
+        };
+        scheduler = Create(std::move(config));
+        auto first = scheduler->SubmitFuture(Request());
+        gate.Wait();
+        auto next = scheduler->SubmitFuture(Request());
+        gate.Release();
+        const auto failure = first.get();
+        const auto rejected = next.get();
+        CHECK(failure.final_state == State::Failed && failure.status.code() == error.code());
+        CHECK(rejected.final_state == State::Failed && rejected.status.code() == ErrorCode::Unavailable);
+        CHECK(!rejected.timings.infer_start_time);
+        CHECK(scheduler->Submit(Request(), [](InferenceOutput&&) {}).code() == ErrorCode::Unavailable);
+        scheduler->Shutdown();
+        const auto m = scheduler->Metrics();
+        CHECK(scheduler->IsCircuitOpen() && m.circuit_open && notices == 1);
+        CHECK(m.failed == 2 && m.rejected == 1 && m.timed_out == 0);
+        CHECK(m.backend_timeouts == (error.code() == ErrorCode::TimedOut ? 1u : 0u));
+    }
+    SchedulerConfig config;
+    auto spec = Spec();
+    spec.fault_injector = [](std::size_t n) {
+        if (n == 2) {
+            return Status::Ok();
+        }
+        if (n == 4) {
+            return Status::RuntimeError("runtime");
+        }
+        return Status::IoError("io");
+    };
+    config.workers.push_back(Worker(std::move(spec)));
+    config.circuit_breaker.consecutive_failure_threshold = 2;
+    auto scheduler = Create(std::move(config));
+    for (int i = 1; i <= 4; ++i) {
+        CHECK(scheduler->SubmitFuture(Request()).get().status.ok() == (i == 2));
+        CHECK(scheduler->IsCircuitOpen() == (i == 4));
+    }
+    SchedulerConfig prep;
+    auto worker = Worker();
+    worker.preprocessor = std::make_unique<ProbePreprocessor>();
+    prep.workers.push_back(std::move(worker));
+    prep.circuit_breaker.consecutive_failure_threshold = 1;
+    scheduler = Create(std::move(prep));
+    CHECK(scheduler->SubmitFuture(Request()).get().status.code() == ErrorCode::IoError);
+    CHECK(!scheduler->IsCircuitOpen());
+    SchedulerConfig disabled;
+    auto mock = Spec();
+    mock.forced_run_status = Status::TimedOut("backend");
+    disabled.workers.push_back(Worker(std::move(mock)));
+    disabled.circuit_breaker.trip_on_timeout = false;
+    scheduler = Create(std::move(disabled));
+    CHECK(scheduler->SubmitFuture(Request()).get().final_state == State::Failed);
+    CHECK(!scheduler->IsCircuitOpen() && scheduler->Metrics().backend_timeouts == 1);
+
+    // 保留队列时由 Worker 取完旧任务，但不得再次进入后端；告警可重入关闭
+    Gate gated;
+    auto stopped = gated.BlockingSpec();
+    stopped.forced_run_status = Status::Unavailable("offline");
+    SchedulerConfig drain;
+    drain.workers.push_back(Worker(std::move(stopped)));
+    drain.circuit_breaker.abort_queued_on_trip = false;
+    drain.circuit_breaker.on_trip = [&](const std::string&) {
+        scheduler->Shutdown();
+    };
+    scheduler = Create(std::move(drain));
+    auto running = scheduler->SubmitFuture(Request());
+    gated.Wait();
+    auto queued = scheduler->SubmitFuture(Request());
+    gated.Release();
+    CHECK(running.get().status.code() == ErrorCode::Unavailable);
+    auto skipped = queued.get();
+    CHECK(skipped.status.code() == ErrorCode::Unavailable && !skipped.timings.infer_start_time);
+    scheduler->Shutdown();
+    CHECK(gated.exits == 1 && scheduler->Metrics().queue.aborted_count == 0);
+
+    // 让长耗时在 Run 返回时被观察，即使没有 Watchdog 采样也应熔断
+    SchedulerConfig elapsed;
+    auto slow = Spec();
+    slow.run_delay_us = 3500;
+    elapsed.circuit_breaker.infer_timeout = 1ms;
+    elapsed.workers.push_back(Worker(std::move(slow)));
+    scheduler = Create(std::move(elapsed));
+    auto late = scheduler->SubmitFuture(Request()).get();
+    CHECK(late.final_state == State::Failed && late.status.code() == ErrorCode::TimedOut);
+    CHECK(late.raw_tensors.empty() && scheduler->Metrics().backend_timeouts == 1 && scheduler->IsCircuitOpen());
+}
+
+// 两核都停在 Mock Run，证明无需任何 Worker 返回就可清空队列
+void TestCircuitBreakerWatchdogInFlight() {
+    const auto before = ThreadCount();
+    Gate gates[2];
+    std::atomic<int> trips{ 0 };
+    SchedulerConfig config;
+    for (auto& gate : gates) {
+        config.workers.push_back(Worker(gate.BlockingSpec()));
+    }
+    config.circuit_breaker.infer_timeout = 80ms;
+    config.circuit_breaker.on_trip = [&](const std::string&) {
+        ++trips;
+    };
+    auto scheduler = Create(std::move(config));
+    auto request = Request();
+    auto pixels = std::make_shared<std::vector<std::uint8_t>>(48);
+    std::weak_ptr<std::vector<std::uint8_t>> owner = pixels;
+    CHECK(Frame::FromExternalHost({ 4, 4, PixelFormat::RGB888 }, pixels->data(), 48, pixels, request.frame).ok());
+    pixels.reset();
+    auto a = scheduler->SubmitFuture(std::move(request));
+    auto b = scheduler->SubmitFuture(Request());
+    gates[0].Wait();
+    gates[1].Wait();
+    CHECK(owner.expired());
+    auto c = scheduler->SubmitFuture(Request());
+    CHECK(c.wait_for(2s) == std::future_status::ready);
+    CHECK(gates[0].exits == 0 && gates[1].exits == 0 && scheduler->IsCircuitOpen());
+    CHECK(scheduler->Submit(Request(), [](InferenceOutput&&) {}).code() == ErrorCode::Unavailable);
+    for (auto& gate : gates) {
+        gate.Release();
+    }
+    scheduler->Shutdown();
+    auto dropped = c.get();
+    CHECK(dropped.final_state == State::Failed && dropped.status.code() == ErrorCode::Unavailable);
+    for (auto* f : { &a, &b }) {
+        auto result = f->get();
+        CHECK(result.final_state == State::Failed && result.status.code() == ErrorCode::TimedOut && result.raw_tensors.empty());
+    }
+    CHECK(trips == 1 && scheduler->Metrics().backend_timeouts == 2);
+    const auto end = SteadyClock::now() + 1s;
+    while (ThreadCount() > before && SteadyClock::now() < end) {
+        std::this_thread::yield();
+    }
+    CHECK(ThreadCount() <= before);
+}
+
+// 只验证 DMA 句柄传递，不依赖 RGA 或 RKNN，也不直接访问设备内存
+struct DmaProbe {
+    int fd = -1;
+    int runs = 0;
+    Gate gate;
+};
+
+class DmaPrep final : public IPreprocessor {
+public:
+    explicit DmaPrep(DmaProbe& probe)
+        : probe_(probe) {}
+    const char* Name() const noexcept override {
+        return "dma-probe";
+    }
+    Status Run(const Frame&, const PreprocessConfig&, Tensor& tensor, LetterboxInfo*) override {
+        if (probe_.fd < 0) {
+            probe_.fd = tensor.DmaFd();
+        }
+        CHECK(probe_.fd >= 0 && tensor.DmaFd() == probe_.fd && tensor.DmaMapping());
+        return Status::Ok();
+    }
+
+private:
+    DmaProbe& probe_;
+};
+
+class DmaBackend final : public IInferenceBackend {
+public:
+    explicit DmaBackend(DmaProbe& probe)
+        : probe_(probe), spec_(Spec()) {}
+    bool IsLoaded() const noexcept override {
+        return true;
+    }
+    Status Load(const ModelConfig&) override {
+        return Status::Ok();
+    }
+    void Reset() noexcept override {}
+    BackendCapabilities Capabilities() const override {
+        return {};
+    }
+    const std::vector<TensorDesc>& InputDescs() const noexcept override {
+        return spec_.input_descs;
+    }
+    const std::vector<TensorDesc>& OutputDescs() const noexcept override {
+        return spec_.output_descs;
+    }
+    Status Run(const std::vector<Tensor>& in, std::vector<Tensor>&) override {
+        CHECK(in.front().DmaFd() == probe_.fd && in.front().DmaOwner());
+        if (++probe_.runs == 1) {
+            probe_.gate.Enter();
+        }
+        return Status::Ok();
+    }
+
+private:
+    DmaProbe& probe_;
+    MockBackendSpec spec_;
+};
+
+void TestWorkerDmaSlotConfigAndLifecycle() {
+    Scheduler scheduler;
+    for (int i = 0; i < 4; ++i) {
+        SchedulerConfig cfg;
+        cfg.input_memory_type = i == 0 ? MemoryType::CudaDevice : MemoryType::DmaBuf;
+        auto spec = Spec();
+        if (i == 1) {
+            spec.input_descs.front().fmt = TensorFormat::NCHW;
+            spec.input_descs.front().dims = { 1, 3, 4, 4 };
+        }
+        if (i == 2) {
+            cfg.dma_heap_path = "/nonexistent/edgeflow-dma";
+        }
+        if (i == 3) {
+            cfg.dma_pool = std::make_shared<BufferPool>();
+        }
+        cfg.workers.push_back(Worker(std::move(spec)));
+        CHECK(!InferenceScheduler::Create(std::move(cfg), scheduler).ok() && !scheduler);
+    }
+    if (::access(DmaBufAllocator::kDefaultHeapPath, R_OK | W_OK) != 0) {
+        std::cout << "[SKIP] no DMA heap\n";
+        return;
+    }
+    BufferPoolConfig options;
+    options.backend = BufferBackend::DmaBuf;
+    options.max_slots = 2;
+    options.max_bytes = 96;
+    auto pool = std::make_shared<BufferPool>();
+    CHECK(BufferPool::Create(options, *pool).ok());
+    // 第三个 Worker 借不到槽位时，前两个必须随创建失败立即归还
+    SchedulerConfig too_many;
+    too_many.input_memory_type = MemoryType::DmaBuf;
+    too_many.dma_pool = pool;
+    for (int i = 0; i < 3; ++i) {
+        too_many.workers.push_back(Worker());
+    }
+    CHECK(!InferenceScheduler::Create(std::move(too_many), scheduler).ok());
+    CHECK(!scheduler && pool->Stats().in_use_slots == 0);
+    for (bool external : { true, false }) {
+        DmaProbe probes[2];
+        SchedulerConfig cfg;
+        cfg.input_memory_type = MemoryType::DmaBuf;
+        if (external) {
+            cfg.dma_pool = pool;
+        }
+        for (auto& probe : probes) {
+            cfg.workers.push_back({ std::make_unique<DmaBackend>(probe), std::make_unique<DmaPrep>(probe) });
+        }
+        scheduler = Create(std::move(cfg));
+        std::vector<std::future<InferenceOutput>> results;
+        for (int i = 0; i < 40; ++i) {
+            results.push_back(scheduler->SubmitFuture(Request()));
+        }
+        for (auto& probe : probes) {
+            probe.gate.Wait();
+        }
+        CHECK(probes[0].fd != probes[1].fd);
+        if (external) {
+            CHECK(pool->Stats().in_use_slots == 2);
+        }
+        for (auto& probe : probes) {
+            probe.gate.Release();
+        }
+        for (auto& result : results) {
+            CHECK(result.get().status.ok());
+        }
+        scheduler->Shutdown();
+        CHECK(probes[0].runs + probes[1].runs == 40 && pool->Stats().in_use_slots == 0);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -640,6 +917,9 @@ int main() {
     TestBackpressure();
     TestShutdown();
     TestRepeatedLifecycle();
+    TestCircuitBreakerOnBackendErrors();
+    TestCircuitBreakerWatchdogInFlight();
+    TestWorkerDmaSlotConfigAndLifecycle();
     if (g_failures.load() != 0) {
         std::cerr << g_failures.load() << " scheduler checks failed\n";
         return 1;

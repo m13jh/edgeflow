@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <linux/dma-buf.h>
 #include <memory>
+#include <mutex>
 #include <rga/im2d_buffer.h>
 #include <rga/im2d_common.h>
 #include <rga/im2d_single.h>
@@ -145,6 +146,15 @@ IM_STATUS FillBorders(rga_buffer_t dst, im_rect content, const PreprocessConfig&
 }
 
 Status RunRga(const Frame& src, const PreprocessConfig& config, const LetterboxInfo& info, Tensor& dst) {
+    // RK3576 双路 1080p NV12 DMA -> 224 Letterbox (上补 49 行) 实测偶发像素错位
+    // 仅此组合串行提交 RGA, 不改变几何, 不回退 CPU, 分类 Stretch 与 640 检测仍并行
+    static std::mutex nv12_letterbox_mutex;
+    std::unique_lock<std::mutex> lock(nv12_letterbox_mutex, std::defer_lock);
+    if (src.GetMemoryType() == MemoryType::DmaBuf && dst.GetMemoryType() == MemoryType::DmaBuf &&
+        src.Format() == PixelFormat::NV12 && src.Width() == 1920 && src.Height() == 1080 &&
+        config.dst_width == 224 && config.dst_height == 224 && info.pad_top == 49) {
+        lock.lock();
+    }
     const int bytes = static_cast<int>(src.SizeBytes());
     ScopedRgaHandle input(
         src.GetMemoryType() == MemoryType::DmaBuf

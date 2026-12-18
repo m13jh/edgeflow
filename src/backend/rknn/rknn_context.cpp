@@ -4,13 +4,17 @@
 #include "edgeflow/core/status.h"
 #include "rknn_api.h"
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <ios>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -86,6 +90,10 @@ Status MapRknnError(int ret, const std::string& api_name) {
     const std::string detail = api_name + " failed " + RknnErrorName(ret) +
                                " (ret=" + std::to_string(ret) + ")";
     switch (ret) {
+    case RKNN_ERR_TIMEOUT:
+        return Status::TimedOut(detail);
+    case RKNN_ERR_DEVICE_UNAVAILABLE:
+        return Status::Unavailable(detail);
     case RKNN_ERR_PARAM_INVALID:
     case RKNN_ERR_INPUT_INVALID:
     case RKNN_ERR_OUTPUT_INVALID:
@@ -462,6 +470,50 @@ bool OutputsCanReuse(const std::vector<Tensor>& outputs, const std::vector<Tenso
 
 } // namespace
 
+// 先发布熔断状态, 再在锁外通知, 允许回调查询原因和重复调用 Trip
+bool RknnCircuitBreaker::Trip(std::string reason) {
+    std::function<void(const std::string&)> callback;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // true 说明已经熔断过了, 幂等操作, 防止多线程并发重复熔断
+        if (open_.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
+        reason_ = std::move(reason);
+        callback = std::move(callback_);
+    }
+    if (callback) {
+        try {
+            callback(reason_);
+        } catch (...) {
+            // 告警异常不能覆盖原始错误
+        }
+    }
+    return true;
+}
+
+std::string RknnCircuitBreaker::Reason() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return reason_;
+}
+
+// 设置回调函数
+void RknnCircuitBreaker::SetOnTrip(std::function<void(const std::string&)> callback) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    callback_.swap(callback);
+}
+
+// 最后一个持有者负责销毁 primary
+struct RknnContext::PrimaryHandle {
+    rknn_context handle = 0;
+
+    ~PrimaryHandle() {
+        if (handle) {
+            (void)rknn_destroy(handle);
+        }
+    }
+};
+
 // 缓存和管理 DMA-BUF 零拷贝输入绑定
 struct RknnContext::InputBinding {
     rknn_context ctx{};             // rknn 句柄
@@ -554,19 +606,8 @@ RknnContext::~RknnContext() noexcept {
 /**
  * 移动构造, 接管源对象的 RKNN 句柄与张量属性并置空源对象
  */
-RknnContext::RknnContext(RknnContext&& other) noexcept
-    : output_mode_(other.output_mode_),
-      output_descs_(std::move(other.output_descs_)),
-      binding_(std::move(other.binding_)),
-      binding_count_(std::exchange(other.binding_count_, 0)),
-      handle_(std::exchange(other.handle_, 0)),
-      input_attrs_(std::move(other.input_attrs_)),
-      output_attrs_(std::move(other.output_attrs_)),
-      model_sha256_(std::move(other.model_sha256_)) {
-    other.output_descs_.clear();
-    other.input_attrs_.clear();
-    other.output_attrs_.clear();
-    other.model_sha256_.clear();
+RknnContext::RknnContext(RknnContext&& other) noexcept {
+    *this = std::move(other);
 }
 
 /**
@@ -575,6 +616,11 @@ RknnContext::RknnContext(RknnContext&& other) noexcept
 RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
     if (this != &other) {
         Reset();
+        primary_owner_ = std::move(other.primary_owner_);
+        is_dup_ = std::exchange(other.is_dup_, false);
+        can_dup_ = std::exchange(other.can_dup_, false);
+        run_timeout_ms_ = std::exchange(other.run_timeout_ms_, 1500);
+        breaker_ = std::move(other.breaker_);
         output_mode_ = other.output_mode_;
         output_descs_ = std::move(other.output_descs_);
         binding_ = std::move(other.binding_);
@@ -595,14 +641,20 @@ RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
  * 销毁当前 RKNN 上下文句柄并清空输入输出属性缓存
  */
 void RknnContext::Reset() noexcept {
+    // 设备绑定 -> dup -> 最后一份主句柄, 释放绑定时 DMA owner 仍有效
     binding_.reset();
+    if (is_dup_ && handle_) {
+        (void)rknn_destroy(static_cast<rknn_context>(handle_));
+    }
+    handle_ = 0;
+    is_dup_ = false;
+    can_dup_ = false;
+    primary_owner_.reset();
+    breaker_.reset();
+    run_timeout_ms_ = 1500;
     binding_count_ = 0;
     output_descs_.clear();
     output_mode_ = RknnOutputMode::Float;
-    if (handle_ != 0) {
-        (void)rknn_destroy(static_cast<rknn_context>(handle_));
-        handle_ = 0;
-    }
     input_attrs_.clear();
     output_attrs_.clear();
     model_sha256_.clear();
@@ -611,7 +663,13 @@ void RknnContext::Reset() noexcept {
 /**
  * 校验并加载指定路径的 RKNN 模型, 初始化上下文并缓存输入输出张量属性
  */
-Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view expected_sha256, bool compute_sha256, RknnOutputMode mode) {
+static Status ReadAndVerifyModelBytes(
+    const std::string& model_path,
+    std::string_view expected_sha256,
+    bool compute_sha256,
+    std::vector<std::uint8_t>& model_bytes,
+    std::string& actual_sha256
+) {
     if (model_path.empty()) {
         return Status::InvalidArgument("model path must not be empty");
     }
@@ -659,49 +717,19 @@ Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view
         if (!in) {
             return Status::IoError("cannot open model file: " + model_path);
         }
-        std::vector<std::uint8_t> model_bytes(static_cast<std::size_t>(file_size));
+        model_bytes.resize(static_cast<std::size_t>(file_size));
         const auto read_size = static_cast<std::streamsize>(file_size);
         in.read(reinterpret_cast<char*>(model_bytes.data()), read_size);
         if (in.gcount() != read_size) {
             return Status::IoError("short read while loading model: " + model_path);
         }
         // 5. 仅在需要校验或显式要求指纹时, 直接在已读入内存的 model_bytes 上算 SHA-256 (零额外 I/O, 零 TOCTOU)
-        std::string actual_sha256;
         if (!normalized_expected.empty() || compute_sha256) {
             actual_sha256 = ComputeSha256Hex(model_bytes.data(), model_bytes.size());
             if (!normalized_expected.empty() && actual_sha256 != normalized_expected) {
                 return Status::RuntimeError("model SHA-256 mismatch: expected " + normalized_expected + ", got " + actual_sha256);
             }
         }
-        // 6. 初始化模型
-        rknn_context new_ctx = 0;
-        const int ret = rknn_init(&new_ctx, model_bytes.data(), static_cast<std::uint32_t>(model_bytes.size()), 0, nullptr);
-        if (ret != RKNN_SUCC) {
-            if (new_ctx != 0) {
-                (void)rknn_destroy(new_ctx);
-            }
-            return MapRknnError(ret, "rknn_init");
-        }
-        if (new_ctx == 0) {
-            return Status::RuntimeError("rknn_init returned RKNN_SUCC but context is zero");
-        }
-        // 7. 转换为自己的 RknnContext 类型管理
-        RknnContext candidate;
-        candidate.handle_ = static_cast<std::uint64_t>(new_ctx);
-        Status status = QueryAllTensorAttrs(new_ctx, candidate.input_attrs_, candidate.output_attrs_);
-        if (!status.ok()) {
-            return status;
-        }
-        // 加载时构造输出模板
-        candidate.output_mode_ = mode;
-        for (const auto& attr : candidate.output_attrs_) {
-            status = BuildOutputDesc(attr, mode, candidate.output_descs_.emplace_back());
-            if (!status.ok()) {
-                return status;
-            }
-        }
-        candidate.model_sha256_ = std::move(actual_sha256);
-        *this = std::move(candidate);
         return Status::Ok();
     } catch (const std::bad_alloc&) {
         return Status::RuntimeError("out of memory");
@@ -710,10 +738,157 @@ Status RknnContext::LoadFromFile(const std::string& model_path, std::string_view
     }
 }
 
+// rknn_dup_context 复制上下文
+Status RknnContext::DuplicateHandle(const RknnContext& primary) {
+    auto src = static_cast<rknn_context>(primary.handle_);
+    rknn_context dup = 0;
+    primary_owner_ = primary.primary_owner_;
+    is_dup_ = true;
+    const int rc = rknn_dup_context(&src, &dup);
+    handle_ = dup;
+    if (rc != RKNN_SUCC) {
+        return MapRknnError(rc, "rknn_dup_context");
+    }
+    return dup ? Status::Ok() : Status::RuntimeError("empty duplicated context");
+}
+
+// 复制元数据
+void RknnContext::CopyMetadata(const RknnContext& primary) {
+    input_attrs_ = primary.input_attrs_;
+    output_attrs_ = primary.output_attrs_;
+    output_descs_ = primary.output_descs_;
+    output_mode_ = primary.output_mode_;
+    model_sha256_ = primary.model_sha256_;
+    breaker_ = primary.breaker_;
+    run_timeout_ms_ = primary.run_timeout_ms_;
+}
+
+Status RknnContext::DupFrom(const RknnContext& primary, RknnContext& out) try {
+    if (&primary == &out || !primary.IsLoaded() || primary.is_dup_ || !primary.can_dup_) {
+        return Status::InvalidArgument("dup requires a fresh single primary");
+    }
+    if (primary.breaker_->IsOpen()) {
+        return Status::Unavailable("RKNN circuit open");
+    }
+    RknnContext child;
+    auto status = child.DuplicateHandle(primary);
+    if (!status.ok()) {
+        return status;
+    }
+    child.CopyMetadata(primary);
+    out = std::move(child);
+    return Status::Ok();
+} catch (const std::bad_alloc&) {
+    return Status::RuntimeError("out of memory");
+}
+
+// 一次性加载所有模型上下文
+Status RknnContext::LoadFromFile(const std::string& path, std::string_view expected, bool compute, RknnOutputMode mode) {
+    std::vector<RknnContext> group;
+    auto status = LoadGroup(path, 1, RknnContextMode::DupContext, group, expected, compute, mode, run_timeout_ms_);
+    if (!status.ok()) {
+        return status;
+    }
+    *this = std::move(group.front());
+    can_dup_ = true;
+    return Status::Ok();
+}
+
+Status RknnContext::LoadGroup(
+    const std::string& path,
+    std::size_t count,
+    RknnContextMode mode,
+    std::vector<RknnContext>& out,
+    std::string_view expected,
+    bool compute,
+    RknnOutputMode output_mode,
+    std::uint32_t timeout,
+    std::shared_ptr<RknnCircuitBreaker> breaker
+) try {
+    if (!count || count > out.max_size() || (mode != RknnContextMode::DupContext && mode != RknnContextMode::DualInit)) {
+        return Status::InvalidArgument("invalid RKNN group");
+    }
+    if (!breaker) {
+        breaker = std::make_shared<RknnCircuitBreaker>();
+    }
+    if (breaker->IsOpen()) {
+        return Status::Unavailable("RKNN circuit open");
+    }
+    // 读取模型文件
+    std::vector<std::uint8_t> bytes;
+    std::string sha;
+    auto status = ReadAndVerifyModelBytes(path, expected, compute, bytes, sha);
+    if (!status.ok()) {
+        return status;
+    }
+    // 回滚
+    std::vector<RknnContext> group(count);
+    struct Rollback {
+        std::vector<RknnContext>& entries; // 保存上下文
+
+        ~Rollback() {
+            while (!entries.empty()) {
+                entries.pop_back();
+            }
+        }
+    } rollback{ group };
+    auto& primary = group.front();
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& ctx = group[i];
+        // DupContext
+        if (i && mode == RknnContextMode::DupContext) {
+            status = ctx.DuplicateHandle(primary);
+            if (!status.ok()) {
+                return status;
+            }
+        } else {
+            // DualInit
+            ctx.primary_owner_ = std::make_shared<PrimaryHandle>();
+            auto& handle = ctx.primary_owner_->handle;
+            const int rc = rknn_init(&handle, bytes.data(), static_cast<std::uint32_t>(bytes.size()), 0, nullptr);
+            if (rc != RKNN_SUCC) {
+                return MapRknnError(rc, "rknn_init");
+            }
+            if (!handle) {
+                return Status::RuntimeError("empty RKNN context");
+            }
+            ctx.handle_ = handle;
+            // 为 DupContext 模式, 那么第一个释放模型数据, 为 DualInit 模式, 最后一个释放模型数据
+            if (mode == RknnContextMode::DupContext || i + 1 == count) {
+                std::vector<std::uint8_t>().swap(bytes);
+            }
+        }
+    }
+    status = QueryAllTensorAttrs(primary.primary_owner_->handle, primary.input_attrs_, primary.output_attrs_);
+    if (!status.ok()) {
+        return status;
+    }
+    primary.output_mode_ = output_mode;
+    for (const auto& attr : primary.output_attrs_) {
+        status = BuildOutputDesc(attr, output_mode, primary.output_descs_.emplace_back());
+        if (!status.ok()) {
+            return status;
+        }
+    }
+    primary.model_sha256_ = std::move(sha);
+    primary.run_timeout_ms_ = timeout;
+    primary.breaker_ = std::move(breaker);
+    for (std::size_t i = 1; i < count; ++i) {
+        group[i].CopyMetadata(primary);
+    }
+    out.swap(group);
+    return Status::Ok();
+} catch (const std::bad_alloc&) {
+    return Status::RuntimeError("out of memory");
+}
+
 /**
  * 查询已加载 RKNN 上下文的 SDK API 版本与驱动版本
  */
 Status RknnContext::QuerySdkVersion(RknnSdkVersion& out) const {
+    if (breaker_ && breaker_->IsOpen()) {
+        return Status::Unavailable("RKNN circuit open");
+    }
     if (!IsLoaded()) {
         return Status::RuntimeError("QuerySdkVersion: context is not loaded");
     }
@@ -738,6 +913,10 @@ Status RknnContext::RunTensors(
     const std::vector<Tensor>& inputs,
     std::vector<Tensor>& outputs
 ) {
+    // 熔断了不能访问
+    can_dup_ = false;
+    if (breaker_ && breaker_->IsOpen())
+        return Status::Unavailable("RKNN circuit open");
     // 1. 检查模型是否加载
     if (!IsLoaded()) {
         return Status::RuntimeError("RunTensors: RKNN model is not loaded");
@@ -759,7 +938,7 @@ Status RknnContext::RunTensors(
         }
         // 3. 创建 RKNN 输入数组
         // TODO(perf): 当前每帧会做一次小型堆分配; 实测单线程开销可忽略, 后续 P3 多线程压测若出现分配器竞争再改为复用缓冲
-        std::vector<rknn_input> raw_inputs(inputs.size());
+        std::vector<rknn_input> raw_inputs(dma ? 0 : inputs.size());
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const Tensor& tensor = inputs[i];
             const RknnTensorInfo& attr = input_attrs_[i];
@@ -840,20 +1019,46 @@ Status RknnContext::RunTensors(
         const auto input_count = static_cast<std::uint32_t>(raw_inputs.size());
         const auto output_count = static_cast<std::uint32_t>(raw_outputs.size());
         // 6. 执行 rknn_inputs_set -> rknn_run -> rknn_outputs_get -> rknn_outputs_release
+        // 设备掉线, 超时及严重运行错误立即通知同组的其他核
+        auto fail = [&](int rc, const char* api, bool run = false) {
+            auto error = MapRknnError(rc, api);
+            if (
+                rc == RKNN_ERR_TIMEOUT || rc == RKNN_ERR_DEVICE_UNAVAILABLE ||
+                (run && (rc == RKNN_ERR_FAIL || rc == RKNN_ERR_CTX_INVALID))
+            ) {
+                breaker_->Trip(error.message());
+            }
+            return error;
+        };
         if (dma) {
             auto status = BindInput(inputs.front());
             if (!status.ok()) {
+                if (status.code() == ErrorCode::TimedOut || status.code() == ErrorCode::Unavailable) {
+                    breaker_->Trip(status.message());
+                }
                 return status;
             }
         } else {
             const int rc = rknn_inputs_set(ctx, input_count, raw_inputs.data());
             if (rc != RKNN_SUCC) {
-                return MapRknnError(rc, "rknn_inputs_set");
+                return fail(rc, "rknn_inputs_set");
             }
         }
+        if (breaker_->IsOpen()) {
+            return Status::Unavailable("RKNN circuit open");
+        }
+        const auto start = std::chrono::steady_clock::now();
         int ret = rknn_run(ctx, nullptr);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
         if (ret != RKNN_SUCC) {
-            return MapRknnError(ret, "rknn_run");
+            return fail(ret, "rknn_run", true);
+        }
+        if (run_timeout_ms_ && elapsed > std::chrono::milliseconds(run_timeout_ms_)) {
+            breaker_->Trip("rknn_run exceeded user timeout");
+            if (reuse_outputs) {
+                outputs.clear();
+            }
+            return Status::TimedOut("rknn_run exceeded user timeout");
         }
         ret = rknn_outputs_get(ctx, output_count, raw_outputs.data(), nullptr);
         // 即使 is_prealloc = 1, 仍需通过 OutputReleaseGuard 调用 rknn_outputs_release 清理驱动内部状态
@@ -864,15 +1069,18 @@ Status RknnContext::RunTensors(
             if (reuse_outputs) {
                 outputs.clear();
             }
-            return MapRknnError(ret, "rknn_outputs_get");
+            return fail(ret, "rknn_outputs_get");
         }
         // 7. 校验驱动返回的实际输出字节数
         for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
             const std::size_t expected_bytes = output_descs_[i].ByteSize();
             if (raw_outputs[i].buf != target_outputs[i].RawData() || raw_outputs[i].size != expected_bytes) {
-                (void)guard.Release();
+                const int release_rc = guard.Release();
                 if (reuse_outputs) {
                     outputs.clear();
+                }
+                if (release_rc != RKNN_SUCC) {
+                    return fail(release_rc, "rknn_outputs_release");
                 }
                 return Status::RuntimeError(
                     "RunTensors: invalid output " + std::to_string(i) +
@@ -887,7 +1095,7 @@ Status RknnContext::RunTensors(
             if (reuse_outputs) {
                 outputs.clear();
             }
-            return MapRknnError(release_ret, "rknn_outputs_release");
+            return fail(release_ret, "rknn_outputs_release");
         }
         // 8. 首次分配路径全部成功后才提交, 保证强异常安全
         if (!reuse_outputs) {
@@ -905,6 +1113,11 @@ Status RknnContext::RunTensors(
  * 设置 NPU 核心运行模式
  */
 Status RknnContext::SetCoreMask(std::string_view core_mask) {
+    // 即使绑核失败也不再允许 dup
+    can_dup_ = false;
+    if (breaker_ && breaker_->IsOpen()) {
+        return Status::Unavailable("RKNN circuit open");
+    }
     if (!IsLoaded()) {
         return Status::RuntimeError("SetCoreMask: RKNN model is not loaded");
     }
