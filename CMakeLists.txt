@@ -10,6 +10,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # 功能开关
 option(EDGEFLOW_WITH_RKNN "Enable RKNN backend" ON)
 option(EDGEFLOW_WITH_RGA "Enable RGA preprocessing" ON)
+option(EDGEFLOW_USE_BUNDLED_RKNN "Prefer bundled third_party/rknn/lib/<arch>/librknnrt.so when present" ON)
 
 # 3. 查找公共依赖
 find_package(JPEG REQUIRED) # 图像库
@@ -91,10 +92,20 @@ endif()
 
 # 8. RKNN 后端
 if (EDGEFLOW_WITH_RKNN)
-    find_library(RKNN_RUNTIME_LIB
-        NAMES rknnrt
-        PATHS /lib /usr/lib
-    )
+    set(EDGEFLOW_BUNDLED_RKNN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/rknn/lib/${CMAKE_SYSTEM_PROCESSOR}")
+    if (EDGEFLOW_USE_BUNDLED_RKNN AND EXISTS "${EDGEFLOW_BUNDLED_RKNN_DIR}/librknnrt.so")
+        # 方案 A: 优先链接工程内自包含的 librknnrt.so, 由 CMake 自动写入构建期 RUNPATH, 不触碰系统库
+        find_library(RKNN_RUNTIME_LIB
+            NAMES rknnrt
+            PATHS "${EDGEFLOW_BUNDLED_RKNN_DIR}"
+            NO_DEFAULT_PATH
+        )
+    else()
+        find_library(RKNN_RUNTIME_LIB
+            NAMES rknnrt
+            PATHS /lib /usr/lib
+        )
+    endif()
 
     if (NOT RKNN_RUNTIME_LIB)
         message(FATAL_ERROR
@@ -392,7 +403,11 @@ if (EDGEFLOW_WITH_RKNN AND EDGEFLOW_WITH_RGA)
         benchmarks/step5_ab.cpp
     )
 
-    foreach(target IN ITEMS edgeflow_step5_tests step5_ab edgeflow_scheduler_rknn_tests)
+    add_executable(worker_scaling_bench
+        benchmarks/worker_scaling_bench.cpp
+    )
+
+    foreach(target IN ITEMS edgeflow_step5_tests step5_ab edgeflow_scheduler_rknn_tests worker_scaling_bench)
         target_compile_definitions(${target}
             PRIVATE
                 STEP5_YOLO="${CMAKE_CURRENT_SOURCE_DIR}/models/yolov8n.rknn"

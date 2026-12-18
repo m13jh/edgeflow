@@ -34,6 +34,7 @@ struct BackendOptions {
     RknnOutputMode output = RknnOutputMode::Float;
     RknnContextMode mode = RknnContextMode::DupContext;
     std::uint32_t timeout = 1500;
+    bool bind_native_outputs = false;
 };
 
 std::string_view NormalizeMask(std::string_view value) {
@@ -80,6 +81,14 @@ Status ParseBackendOptions(const ModelConfig& config, BackendOptions& opts) {
             const auto parsed = std::from_chars(value.data(), end, opts.timeout);
             if (parsed.ec != std::errc{} || parsed.ptr != end) {
                 return Status::InvalidArgument("invalid run_timeout_ms");
+            }
+        } else if (key == "bind_native_outputs") {
+            if (value == "true" || value == "1") {
+                opts.bind_native_outputs = true;
+            } else if (value == "false" || value == "0") {
+                opts.bind_native_outputs = false;
+            } else {
+                return Status::InvalidArgument("invalid bind_native_outputs");
             }
         } else {
             return Status::InvalidArgument("Unknown RKNN backend option: " + key);
@@ -171,6 +180,12 @@ Status RknnBackend::Load(const ModelConfig& config) {
                 return status;
             }
         }
+        if (opts.bind_native_outputs) {
+            status = candidate.BindNativeOutputs();
+            if (!status.ok()) {
+                return status;
+            }
+        }
         // 5. 构造临时输入输出描述
         std::vector<TensorDesc> new_input_descs;
         status = BuildTensorDescs(candidate.inputs(), new_input_descs);
@@ -235,6 +250,14 @@ Status RknnBackend::CreatePool(const RknnPoolConfig& config, RknnBackendPool& ou
         status = BuildTensorDescs(ctx.inputs(), descs);
         if (!status.ok()) {
             return status;
+        }
+        // 完成整组复制与绑核后，再配置分段计时与输出零拷贝绑定
+        ctx.profile_outputs_ = config.profile_outputs;
+        if (config.bind_native_outputs || opts.bind_native_outputs) {
+            status = ctx.BindNativeOutputs();
+            if (!status.ok()) {
+                return status;
+            }
         }
         pool.backends.emplace_back(new RknnBackend(std::move(ctx), std::move(descs)));
     }

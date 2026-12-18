@@ -120,6 +120,17 @@ public:
         return binding_count_;
     }
 
+    // 分段耗时统计（仅在开启 profile_outputs 且 Worker 空闲时读取）
+    struct OutputTiming {
+        double prepare_ms = 0;
+        double run_ms = 0;
+        double fetch_ms = 0;
+    };
+    OutputTiming GetOutputTiming() const noexcept {
+        return timing_;
+    }
+    bool HasBoundOutputs() const noexcept;
+
     Status QuerySdkVersion(RknnSdkVersion& out) const;
     void Reset() noexcept;
     // 通用推理接口，支持多输入和多输出
@@ -168,6 +179,12 @@ private:
     Status DuplicateHandle(const RknnContext& primary);
     // 从主上下文拷贝模型元数据
     void CopyMetadata(const RknnContext& primary);
+    friend class RknnBackend;
+    struct BoundOutputs;
+    std::unique_ptr<BoundOutputs> bound_outputs_;
+    OutputTiming timing_;
+    bool profile_outputs_ = false;
+    Status BindNativeOutputs();
     struct InputBinding;
     Status BindInput(const Tensor& src);
 

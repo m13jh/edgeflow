@@ -104,6 +104,8 @@ bool Equal(const Outputs& a, const Outputs& b) {
     }
     for (std::size_t i = 0; i < a.size(); ++i) {
         if (
+            a[i].Desc().name != b[i].Desc().name || a[i].Desc().fmt != b[i].Desc().fmt ||
+            !(a[i].Desc().quant == b[i].Desc().quant) ||
             a[i].Desc().dtype != b[i].Desc().dtype || a[i].Desc().dims != b[i].Desc().dims ||
             a[i].SizeBytes() != b[i].SizeBytes() || !a[i].RawData() || !b[i].RawData() ||
             std::memcmp(a[i].RawData(), b[i].RawData(), a[i].SizeBytes()) != 0
@@ -139,9 +141,10 @@ struct Pipeline {
     std::vector<RgaPreprocessor*> preprocessors;
     std::unique_ptr<InferenceScheduler> scheduler;
 
-    Pipeline(const Model& model, Mode mode, int cores, bool trip = false) {
+    Pipeline(const Model& model, Mode mode, int cores, bool trip = false, bool bind = false) {
         RknnPoolConfig opts;
         opts.model_config = model.Config();
+        opts.bind_native_outputs = bind;
         opts.context_mode = mode;
         opts.core_masks.resize(cores);
         opts.run_timeout_ms = trip ? 1 : 1500;
@@ -310,6 +313,30 @@ void TestLifecycle(const Model& model, const Sources& src, const References& ref
     Check(!delta.open_fds_delta && Threads() == threads && delta.vm_rss_delta_kib < 4096, "resource growth");
 }
 
+void TestBoundOutputs(const Model& yolo, const Sources& src, const References& ref) {
+    // 1. Float 输出模式不允许开启原生输出直绑，必须显式返回 Unsupported
+    {
+        RknnPoolConfig opts;
+        opts.model_config = yolo.Config();
+        opts.model_config.backend_options["output_mode"] = "float";
+        opts.core_masks = { "0" };
+        opts.bind_native_outputs = true;
+        RknnBackendPool group;
+        auto status = RknnBackend::CreatePool(opts, group);
+        Check(status.code() == ErrorCode::Unsupported && group.backends.empty(), "accepted incompatible float output binding");
+    }
+    // 2. 单核与双核绑定原生输出 + ARM NEON 还原，逐字节对齐串行参考结果
+    for (int cores : { 1, 2 }) {
+        Pipeline pipe(yolo, Mode::DupContext, cores, false, true);
+        for (const auto* b : pipe.backends) {
+            Check(b->raw_context().HasBoundOutputs(), "bound outputs not enabled");
+        }
+        Batch(pipe, yolo, src, ref, true, 20);
+        pipe.Close(20);
+    }
+    std::cout << "bound native outputs regression: 1W & 2W byte-exact OK" << std::endl;
+}
+
 } // namespace
 
 int main() try {
@@ -335,6 +362,8 @@ int main() try {
         }
         if (model.size == 224) {
             TestLifecycle(model, src, ref);
+        } else if (model.size == 640) {
+            TestBoundOutputs(model, src, ref);
         }
     }
     // 独立验证曾出现错位的 224 Letterbox 路径，精度要求与默认分类配置相同

@@ -1,12 +1,7 @@
 /****************************************************************************
 *
-*    Copyright (c) 2017 - 2022 by Rockchip Corp.  All rights reserved.
-*
-*    The material in this file is confidential and contains trade secrets
-*    of Rockchip Corporation. This is proprietary information owned by
-*    Rockchip Corporation. No part of this work may be disclosed,
-*    reproduced, copied, transmitted, or used in any way for any purpose,
-*    without the express written permission of Rockchip Corporation.
+*    Copyright (c) 2026 by Rockchip Electronics Co., Ltd.
+*    All rights reserved.
 *
 *****************************************************************************/
 
@@ -86,7 +81,14 @@ extern "C" {
    This flags is generally used when the output data of the NPU is not accessed by the CPU, 
    but is accessed by the GPU or RGA to reduce the time required to flush the cache. 
    !!! Don't use this flags when you call rknn_outputs_get() to get output data.*/
-#define RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE    0x00008000
+#define RKNN_FLAG_DISABLE_FLUSH_OUTPUT_MEM_CACHE   0x00008000
+
+/* This flag is used when the model data buffer is allocated by NPU, and can be accessed by NPU directly. */
+#define RKNN_FLAG_MODEL_BUFFER_ZERO_COPY           0x00010000
+
+/* This flag is a memory allocation flag, which is used in rknn_create_mem2() when no context is available. */
+#define RKNN_MEM_FLAG_ALLOC_NO_CONTEXT             0x00020000
+
 
 /*
     Error code returned by the RKNN API.
@@ -106,6 +108,9 @@ extern "C" {
 #define RKNN_ERR_INCOMPATILE_PRE_COMPILE_MODEL  -11     /* This RKNN model use pre_compile mode, but not compatible with current driver. */
 #define RKNN_ERR_INCOMPATILE_OPTIMIZATION_LEVEL_VERSION  -12     /* This RKNN model set optimization level, but not compatible with current driver. */
 #define RKNN_ERR_TARGET_PLATFORM_UNMATCH        -13     /* This RKNN model set target platform, but not compatible with current platform. */
+#define RKNN_ERR_KEY_INVALID                    -14     /* The decryption key envelope is invalid or could not be parsed. */
+#define RKNN_ERR_DECRYPT_FAILED                 -15     /* Model or key-envelope decryption failed. */
+#define RKNN_ERR_SOC_BIND_FAILED                -16     /* Current SoC platform does not match any bound platform (SoC bind failure). */
 
 /*
     Definition for tensor
@@ -176,6 +181,7 @@ typedef enum _rknn_tensor_type {
     RKNN_TENSOR_INT64,                                  /* data type is int64. */
     RKNN_TENSOR_BOOL,
     RKNN_TENSOR_INT4,
+    RKNN_TENSOR_BFLOAT16,
 
     RKNN_TENSOR_TYPE_MAX
 } rknn_tensor_type;
@@ -194,6 +200,7 @@ inline static const char* get_type_string(rknn_tensor_type type)
     case RKNN_TENSOR_INT64: return "INT64";
     case RKNN_TENSOR_BOOL: return "BOOL";
     case RKNN_TENSOR_INT4: return "INT4";
+    case RKNN_TENSOR_BFLOAT16: return "BF16";
     default: return "UNKNOW";
     }
 }
@@ -367,12 +374,13 @@ typedef enum _rknn_tensor_mem_flags {
 } rknn_tensor_mem_flags;
 
 /*
-   The mode to sync cacheable rknn memory.
+   The mode to allocate rknn memory.
 */
 typedef enum _rknn_mem_alloc_flags {
     RKNN_FLAG_MEMORY_FLAGS_DEFAULT = 0 << 0, /* Same with RKNN_FLAG_MEMORY_CACHEABLE */
     RKNN_FLAG_MEMORY_CACHEABLE  = 1 << 0, /* Create Cacheable memory. */
     RKNN_FLAG_MEMORY_NON_CACHEABLE = 1 << 1, /* Create NON-Cacheable memory. */
+    RKNN_FLAG_MEMORY_TRY_ALLOC_SRAM = 1 << 2, /* Try to allocate memory in SRAM if possible. if SRAM is not enough, allocate rest memory in DRAM. */
 } rknn_mem_alloc_flags;
 
 /*
@@ -433,14 +441,29 @@ typedef struct _rknn_output {
 } rknn_output;
 
 /*
+    Helper struct for passing the encrypted-model key envelope to rknn_init
+    via rknn_init_extend.user_key.
+*/
+typedef struct _rknn_decrypt_key_mem {
+    void*       key_data;                                /* pointer to the RKKE key-envelope memory */
+    uint32_t    key_size;                                /* length of the envelope in bytes */
+} rknn_decrypt_key_mem;
+
+/*
     the extend information for rknn_init.
 */
 typedef struct _rknn_init_extend {
-    rknn_context ctx;                                    /* rknn context */
-    int32_t      real_model_offset;                      /* real rknn model file offset, only valid when init context with rknn file path */
-    uint32_t     real_model_size;                        /* real rknn model file size, only valid when init context with rknn file path */
-    uint8_t      reserved[120];                          /* reserved */
+    rknn_context            ctx;                                    /* rknn context */
+    int32_t                 real_model_offset;                      /* real rknn model file offset, only valid when init context with rknn file path and zero-copy model model */
+    uint32_t                real_model_size;                        /* real rknn model file size, only valid when init context with rknn file path and zero-copy model model */
+    int32_t                 model_buffer_fd;                        /* the fd of model buffer. */
+    uint32_t                model_buffer_flags;                     /* the flags of model_buffer */
+    rknn_decrypt_key_mem*   user_key;                               /* pointer to user-supplied encryption key material
+                                                                       (rknn_decrypt_key_mem*). Used for RKCE encrypted
+                                                                       models. NULL for plaintext models. */
+    uint8_t                 reserved[112];                          /* reserved */
 } rknn_init_extend;
+
 
 /*
     the extend information for rknn_run.
@@ -545,7 +568,7 @@ int rknn_set_batch_core_num(rknn_context context, int core_num);
 
 /*  rknn_set_core_mask
 
-    set rknn core mask.(only supported on RK3588 now)
+    set the core mask for the model.(only supported on multi-core NPU platform)
 
     RKNN_NPU_CORE_AUTO: auto mode, default value
     RKNN_NPU_CORE_0: core 0 mode
@@ -689,7 +712,7 @@ rknn_tensor_mem* rknn_create_mem(rknn_context ctx, uint32_t size);
     input:
         rknn_context ctx            the handle of context.
         uint64_t size               the size of tensor buffer.
-        uint64_t alloc_flags              control the memory is cacheable
+        uint64_t alloc_flags        memory allocation flags.
     return:
         rknn_tensor_mem             the pointer of tensor memory information.
 */

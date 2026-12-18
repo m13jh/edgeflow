@@ -15,6 +15,8 @@ struct RknnPoolConfig {
     std::vector<std::string> core_masks = { "0", "1" }; // 绑定的核
     std::optional<RknnContextMode> context_mode;        // RKNN上下文模式
     std::optional<std::uint32_t> run_timeout_ms;        // 推理超时时间, 单位 ms
+    bool bind_native_outputs = false;                   // 原生 INT8 NC1HWC2 输出零拷贝绑定 + NEON 布局还原
+    bool profile_outputs = false;                       // 分段采样 prepare/run/fetch 耗时（基准测试用）
 };
 
 // 后端复用池

@@ -3,6 +3,9 @@
 #include "edgeflow/core/sha256.h"
 #include "edgeflow/core/status.h"
 #include "rknn_api.h"
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -514,6 +517,117 @@ struct RknnContext::PrimaryHandle {
     }
 };
 
+// 固定绑定原生 INT8 NC1HWC2 输出缓冲，设备内存仅在当前 RunTensors 内访问。
+// 交付给下游前利用 ARM NEON 将 16x16 通道块转置还原为连续 NCHW。
+struct RknnContext::BoundOutputs {
+    rknn_context ctx{};
+    std::vector<rknn_tensor_mem*> mem;
+
+    ~BoundOutputs() {
+        for (auto* m : mem) {
+            if (m) {
+                (void)rknn_destroy_mem(ctx, m);
+            }
+        }
+    }
+
+    static void UnpackBlock(const std::uint8_t* src, std::uint8_t* dst, std::size_t pixels, std::size_t channels) {
+        std::size_t p = 0;
+#if defined(__aarch64__)
+        if (channels == 16) {
+            for (; p + 16 <= pixels; p += 16) {
+                const auto* block = src + 16 * p;
+                const auto a = vld4q_u8(block);
+                const auto b = vld4q_u8(block + 64);
+                const auto c = vld4q_u8(block + 128);
+                const auto d = vld4q_u8(block + 192);
+                for (int j = 0; j < 4; ++j) {
+                    auto lo = vuzp1q_u8(a.val[j], b.val[j]);
+                    auto hi = vuzp1q_u8(c.val[j], d.val[j]);
+                    vst1q_u8(dst + static_cast<std::size_t>(j) * pixels + p, vuzp1q_u8(lo, hi));
+                    vst1q_u8(dst + static_cast<std::size_t>(j + 8) * pixels + p, vuzp2q_u8(lo, hi));
+                    lo = vuzp2q_u8(a.val[j], b.val[j]);
+                    hi = vuzp2q_u8(c.val[j], d.val[j]);
+                    vst1q_u8(dst + static_cast<std::size_t>(j + 4) * pixels + p, vuzp1q_u8(lo, hi));
+                    vst1q_u8(dst + static_cast<std::size_t>(j + 12) * pixels + p, vuzp2q_u8(lo, hi));
+                }
+            }
+        }
+#endif
+        for (std::size_t channel = 0; channel < channels; ++channel) {
+            for (std::size_t i = p; i < pixels; ++i) {
+                dst[channel * pixels + i] = src[16 * i + channel];
+            }
+        }
+    }
+
+    void Unpack(std::vector<Tensor>& target) const {
+        for (std::size_t i = 0; i < mem.size(); ++i) {
+            const auto& dims = target[i].Desc().dims;
+            const std::size_t channels = static_cast<std::size_t>(dims[1]);
+            const std::size_t pixels = static_cast<std::size_t>(dims[2]) * static_cast<std::size_t>(dims[3]);
+            auto* dst = static_cast<std::uint8_t*>(target[i].RawMutableData());
+            const auto* src = static_cast<const std::uint8_t*>(mem[i]->virt_addr);
+            for (std::size_t ch = 0; ch < channels; ch += 16) {
+                UnpackBlock(src + ch * pixels, dst + ch * pixels, pixels, std::min<std::size_t>(16, channels - ch));
+            }
+        }
+    }
+};
+
+bool RknnContext::HasBoundOutputs() const noexcept {
+    return bound_outputs_ != nullptr;
+}
+
+Status RknnContext::BindNativeOutputs() {
+    auto bound = std::make_unique<BoundOutputs>();
+    bound->ctx = static_cast<rknn_context>(handle_);
+    bound->mem.resize(output_descs_.size());
+    for (std::size_t i = 0; i < output_descs_.size(); ++i) {
+        const auto& desc = output_descs_[i];
+        const auto& dims = desc.dims;
+        if (output_mode_ != RknnOutputMode::Native || desc.dtype != DataType::Int8 ||
+            desc.fmt != TensorFormat::NCHW || dims.size() != 4 || dims[0] != 1) {
+            return Status::Unsupported("output binding requires native batch-1 NCHW INT8");
+        }
+        rknn_tensor_attr attr{};
+        attr.index = static_cast<std::uint32_t>(i);
+        int rc = rknn_query(bound->ctx, RKNN_QUERY_NATIVE_OUTPUT_ATTR, &attr, sizeof(attr));
+        if (rc != RKNN_SUCC) {
+            return MapRknnError(rc, "query native output");
+        }
+        const auto& q = desc.quant;
+        const bool same_quant =
+            (attr.qnt_type == RKNN_TENSOR_QNT_NONE && q.type == QuantType::None) ||
+            (attr.qnt_type == RKNN_TENSOR_QNT_DFP && q.type == QuantType::Dfp && q.fl == attr.fl) ||
+            (attr.qnt_type == RKNN_TENSOR_QNT_AFFINE_ASYMMETRIC && q.type == QuantType::Affine &&
+             q.zp == attr.zp && q.scale == attr.scale);
+        const std::size_t c = static_cast<std::size_t>(dims[1]);
+        const std::size_t h = static_cast<std::size_t>(dims[2]);
+        const std::size_t w = static_cast<std::size_t>(dims[3]);
+        // 仅接受无行间填充的 [1, C1, H, W, 16]；尾部通道填充在 Unpack 中裁剪掉
+        if (!same_quant || attr.type != RKNN_TENSOR_INT8 || attr.fmt != RKNN_TENSOR_NC1HWC2 || attr.n_dims != 5 ||
+            attr.dims[0] != 1 || attr.dims[2] != h || attr.dims[3] != w || attr.dims[4] != 16 ||
+            attr.dims[1] < (c + 15) / 16 || (attr.w_stride && attr.w_stride != w) ||
+            attr.size_with_stride != attr.size || attr.size < desc.ByteSize() ||
+            attr.dims[1] > std::numeric_limits<std::uint32_t>::max() / 16 / h / w ||
+            attr.size != static_cast<std::size_t>(attr.dims[1]) * h * w * 16) {
+            return Status::Unsupported("unsupported native output layout or stride");
+        }
+        auto*& m = bound->mem[i];
+        m = rknn_create_mem(bound->ctx, attr.size_with_stride);
+        if (!m || !m->virt_addr || m->size < attr.size_with_stride) {
+            return Status::RuntimeError("create native output memory failed");
+        }
+        rc = rknn_set_io_mem(bound->ctx, m, &attr);
+        if (rc != RKNN_SUCC) {
+            return MapRknnError(rc, "bind native output");
+        }
+    }
+    bound_outputs_ = std::move(bound);
+    return Status::Ok();
+}
+
 // 缓存和管理 DMA-BUF 零拷贝输入绑定
 struct RknnContext::InputBinding {
     rknn_context ctx{};             // rknn 句柄
@@ -623,6 +737,9 @@ RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
         breaker_ = std::move(other.breaker_);
         output_mode_ = other.output_mode_;
         output_descs_ = std::move(other.output_descs_);
+        profile_outputs_ = std::exchange(other.profile_outputs_, false);
+        timing_ = std::exchange(other.timing_, OutputTiming{});
+        bound_outputs_ = std::move(other.bound_outputs_);
         binding_ = std::move(other.binding_);
         binding_count_ = std::exchange(other.binding_count_, 0);
         handle_ = std::exchange(other.handle_, 0);
@@ -641,7 +758,10 @@ RknnContext& RknnContext::operator=(RknnContext&& other) noexcept {
  * 销毁当前 RKNN 上下文句柄并清空输入输出属性缓存
  */
 void RknnContext::Reset() noexcept {
-    // 设备绑定 -> dup -> 最后一份主句柄, 释放绑定时 DMA owner 仍有效
+    // 设备输出/输入绑定 -> dup -> 最后一份主句柄, 释放绑定时 DMA owner 仍有效
+    bound_outputs_.reset();
+    profile_outputs_ = false;
+    timing_ = {};
     binding_.reset();
     if (is_dup_ && handle_) {
         (void)rknn_destroy(static_cast<rknn_context>(handle_));
@@ -933,6 +1053,9 @@ Status RknnContext::RunTensors(
     }
     try {
         const bool dma = inputs.front().GetMemoryType() == MemoryType::DmaBuf;
+        if (!dma && bound_outputs_) {
+            return Status::Unsupported("native output binding requires a DMA input");
+        }
         if (!dma && binding_) {
             return Status::Unsupported("Reload model before switching DMA input to Host");
         }
@@ -989,6 +1112,9 @@ Status RknnContext::RunTensors(
             input.type = type;
             input.fmt = fmt;
         }
+        using Clock = std::chrono::steady_clock;
+        using Millis = std::chrono::duration<double, std::milli>;
+        const auto prepare_start = profile_outputs_ ? Clock::now() : Clock::time_point{};
         // 4. 判断走 复用路径 还是 首次分配路径
         const bool reuse_outputs = OutputsCanReuse(outputs, output_descs_);
         std::vector<Tensor> allocated;
@@ -1005,15 +1131,17 @@ Status RknnContext::RunTensors(
             }
         }
         std::vector<Tensor>& target_outputs = reuse_outputs ? outputs : allocated;
-        // 5. 配置 rknn_output, 启用 is_prealloc = 1 直接写入目标 Tensor
-        // TODO(perf): 同 raw_inputs, 后续若有并发分配器竞争再复用缓冲
-        std::vector<rknn_output> raw_outputs(output_attrs_.size());
+        // 5. 配置 rknn_output, 启用 is_prealloc = 1 直接写入目标 Tensor（绑定路径跳过）
+        std::vector<rknn_output> raw_outputs(bound_outputs_ ? 0 : output_attrs_.size());
         for (std::size_t i = 0; i < raw_outputs.size(); ++i) {
             raw_outputs[i].index = static_cast<std::uint32_t>(i);
             raw_outputs[i].want_float = (output_mode_ == RknnOutputMode::Float);
             raw_outputs[i].is_prealloc = 1;
             raw_outputs[i].buf = target_outputs[i].RawMutableData();
             raw_outputs[i].size = static_cast<std::uint32_t>(target_outputs[i].SizeBytes());
+        }
+        if (profile_outputs_) {
+            timing_.prepare_ms += Millis(Clock::now() - prepare_start).count();
         }
         const auto ctx = static_cast<rknn_context>(handle_);
         const auto input_count = static_cast<std::uint32_t>(raw_inputs.size());
@@ -1047,9 +1175,16 @@ Status RknnContext::RunTensors(
         if (breaker_->IsOpen()) {
             return Status::Unavailable("RKNN circuit open");
         }
-        const auto start = std::chrono::steady_clock::now();
+        const auto start = Clock::now();
         int ret = rknn_run(ctx, nullptr);
-        const auto elapsed = std::chrono::steady_clock::now() - start;
+        const auto run_end = Clock::now();
+        const auto elapsed = run_end - start;
+        auto record_output = [&] {
+            if (profile_outputs_) {
+                timing_.run_ms += Millis(elapsed).count();
+                timing_.fetch_ms += Millis(Clock::now() - run_end).count();
+            }
+        };
         if (ret != RKNN_SUCC) {
             return fail(ret, "rknn_run", true);
         }
@@ -1059,6 +1194,14 @@ Status RknnContext::RunTensors(
                 outputs.clear();
             }
             return Status::TimedOut("rknn_run exceeded user timeout");
+        }
+        if (bound_outputs_) {
+            bound_outputs_->Unpack(target_outputs);
+            record_output();
+            if (!reuse_outputs) {
+                outputs = std::move(allocated);
+            }
+            return Status::Ok();
         }
         ret = rknn_outputs_get(ctx, output_count, raw_outputs.data(), nullptr);
         // 即使 is_prealloc = 1, 仍需通过 OutputReleaseGuard 调用 rknn_outputs_release 清理驱动内部状态
@@ -1097,6 +1240,7 @@ Status RknnContext::RunTensors(
             }
             return fail(release_ret, "rknn_outputs_release");
         }
+        record_output();
         // 8. 首次分配路径全部成功后才提交, 保证强异常安全
         if (!reuse_outputs) {
             outputs = std::move(allocated);
