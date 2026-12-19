@@ -1,0 +1,36 @@
+# RK3576 最佳吞吐并发调度压测配置 (4W dup + bound + NEON, 实测 ~178 FPS)
+version: 1
+
+model:
+  path: ./models/yolov8n.rknn
+  backend: rknn
+  output_mode: native
+  zero_copy: true
+  bind_native_outputs: true
+  run_timeout_ms: 5000
+
+preprocess:
+  backend: rga
+  resize: auto
+  src:
+    width: 1920
+    height: 1080
+    format: nv12
+    memory: dmabuf
+
+scheduler:
+  npu_mode: dual_core # core0_1 | dual_core | auto
+  workers: 4
+  context_mode: dup # dup | dual_init
+  queue_size: 32
+  backpressure: block # block | reject | drop_oldest | drop_newest
+  deadline_ms: 0
+
+bench:
+  target: scheduler
+  workload: sustained
+  streams: 4
+  inflight: 4
+  warmup: 40
+  requests: 5000
+  output: ""

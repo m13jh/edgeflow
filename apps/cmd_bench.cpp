@@ -3,12 +3,11 @@
 #include "cli_common.h"
 #include "cmd_bench_preprocess.h"
 #include "cmd_bench_scheduler.h"
-#include "edgeflow/core/system_probe.h"
+#include "edgeflow/core/config.h"
 #include <cstddef>
 #include <iostream>
 #include <optional>
 #include <string>
-#include <string_view>
 
 #if EDGEFLOW_WITH_RKNN
 #include "edgeflow/backend/inference_backend.h"
@@ -27,21 +26,6 @@
 
 namespace edgeflow::cli {
 namespace {
-
-// bench rknn 命令行参数结构体
-struct BenchRknnCliOptions {
-    std::string model_path;
-    std::string expected_sha256;
-    std::string input_path;
-    std::string core_mask = "auto";
-    std::size_t warmup = 20;
-    std::size_t runs = 10000;
-    std::string output_path;
-};
-
-bool IsValidCoreMask(std::string_view value) noexcept {
-    return value == "auto" || value == "0" || value == "1" || value == "0_1";
-}
 
 #if EDGEFLOW_WITH_RKNN
 
@@ -82,7 +66,7 @@ Status BuildSyntheticInputs(
 /**
  * 执行 RKNN 后端压测并按 Unix 规范输出纯净 JSON 或写入文件
  */
-int BenchRknn(const BenchRknnCliOptions& cli_options) {
+int BenchRknn(const BenchRknnConfig& cli_options) {
     // 1. 加载 RKNN 模型并计时
     RknnBackend backend;
     ModelConfig config;
@@ -198,103 +182,38 @@ int BenchRknn(const BenchRknnCliOptions& cli_options) {
 } // namespace
 
 int RunBenchCommand(int argc, char* argv[]) {
-    if (argc == 2) {
-        std::cerr << "edgeflow bench: missing benchmark target (expected: rknn, preprocess, scheduler)\n";
-        PrintUsage(std::cerr);
+    constexpr const char* kCmd = "edgeflow bench";
+    std::optional<std::string> config_path;
+    bool show_help = false;
+    if (ParseConfigFlag(argc, argv, kCmd, /*required=*/true, config_path, show_help) != kExitOk) {
         return kExitUsage;
     }
-    const std::string_view target(argv[2]);
-    if (target == "--help" || target == "-h") {
+    if (show_help) {
         PrintUsage(std::cout);
         return kExitOk;
     }
-    if (target == "preprocess") {
-        return RunBenchPreprocessCommand(argc, argv);
+
+    ScenarioConfig cfg;
+    if (const int rc = LoadConfigOrReport(kCmd, *config_path, cfg); rc != kExitOk) {
+        return rc;
     }
-    if (target == "scheduler") {
-        return RunBenchSchedulerCommand(argc, argv);
-    }
-    if (target != "rknn") {
-        std::cerr << "edgeflow bench: unknown benchmark target: " << target
-                  << " (expected: rknn, preprocess, scheduler)\n";
-        return kExitUsage;
-    }
-    if (argc == 4 && (std::string_view(argv[3]) == "--help" || std::string_view(argv[3]) == "-h")) {
-        PrintUsage(std::cout);
-        return kExitOk;
-    }
-    BenchRknnCliOptions options;
-    std::optional<std::string> core_mask;
-    std::optional<std::size_t> warmup;
-    std::optional<std::size_t> runs;
-    for (int i = 3; i < argc; ++i) {
-        const std::string_view flag(argv[i]);
-        if (flag == "--model" || flag == "--input" || flag == "--output") {
-            auto& value = (flag == "--model" ? options.model_path : (flag == "--input" ? options.input_path : options.output_path));
-            if (!value.empty()) {
-                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                std::cerr << "edgeflow bench rknn: " << flag << " requires a path\n";
-                return kExitUsage;
-            }
-            value = argv[++i];
-        } else if (flag == "--sha256") {
-            if (!options.expected_sha256.empty()) {
-                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                std::cerr << "edgeflow bench rknn: --sha256 requires a 64-character hex string\n";
-                return kExitUsage;
-            }
-            options.expected_sha256 = argv[++i];
-        } else if (flag == "--core-mask") {
-            if (core_mask.has_value()) {
-                std::cerr << "edgeflow bench rknn: duplicate option: --core-mask\n";
-                return kExitUsage;
-            }
-            if (i + 1 == argc || !IsValidCoreMask(argv[i + 1])) {
-                std::cerr << "edgeflow bench rknn: --core-mask must be one of: auto, 0, 1, 0_1\n";
-                return kExitUsage;
-            }
-            core_mask = argv[++i];
-        } else if (flag == "--warmup" || flag == "--runs") {
-            auto& value = (flag == "--warmup" ? warmup : runs);
-            if (value.has_value()) {
-                std::cerr << "edgeflow bench rknn: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            if (i + 1 == argc) {
-                std::cerr << "edgeflow bench rknn: " << flag << " requires an integer\n";
-                return kExitUsage;
-            }
-            std::size_t parsed = 0;
-            if (!ParseSize(argv[++i], parsed) || (flag == "--runs" && parsed == 0)) {
-                std::cerr << "edgeflow bench rknn: " << flag
-                          << (flag == "--warmup" ? " requires an integer >= 0\n"
-                                                 : " requires an integer >= 1\n");
-                return kExitUsage;
-            }
-            value = parsed;
-        } else {
-            std::cerr << "edgeflow bench rknn: unknown argument: " << flag << '\n';
-            return kExitUsage;
-        }
-    }
-    options.core_mask = core_mask.value_or(options.core_mask);
-    options.warmup = warmup.value_or(options.warmup);
-    options.runs = runs.value_or(options.runs);
+    if (const auto* rknn = std::get_if<BenchRknnConfig>(&cfg)) {
 #if EDGEFLOW_WITH_RKNN
-    if (options.model_path.empty()) {
-        options.model_path = SystemProbe::kDefaultModelPath;
-    }
-    return BenchRknn(options);
+        return BenchRknn(*rknn);
 #else
-    std::cerr << "edgeflow bench rknn: RKNN backend is disabled (EDGEFLOW_WITH_RKNN=OFF)\n";
-    return kExitHealthFailed;
+        (void)rknn;
+        std::cerr << "edgeflow bench: RKNN backend is disabled (EDGEFLOW_WITH_RKNN=OFF)\n";
+        return kExitHealthFailed;
 #endif
+    }
+    if (const auto* prep = std::get_if<BenchPreprocessConfig>(&cfg)) {
+        return RunBenchPreprocess(*prep);
+    }
+    if (const auto* sched = std::get_if<BenchSchedulerConfig>(&cfg)) {
+        return RunBenchScheduler(*sched);
+    }
+    std::cerr << kCmd << ": config has no 'bench' section (scenario: " << ConfigScenarioName(cfg) << ")\n";
+    return kExitUsage;
 }
 
 } // namespace edgeflow::cli

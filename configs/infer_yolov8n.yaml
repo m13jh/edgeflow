@@ -1,0 +1,21 @@
+# YOLOv8n 目标检测推理配置 (RGA Letterbox + DMA-BUF 零拷贝 + 原生 INT8 输出)
+version: 1
+
+model:
+  path: ./models/yolov8n.rknn
+  output_mode: native # float | native
+  zero_copy: true
+
+preprocess:
+  backend: auto # auto | rga | cpu
+  resize: letterbox # 检测使用 letterbox 并自动还原原图坐标
+
+postprocess:
+  task: detect
+  conf_threshold: 0.25
+  iou_threshold: 0.45
+
+infer:
+  input: ./models/bus.jpg
+  warmup: 5
+  runs: 20

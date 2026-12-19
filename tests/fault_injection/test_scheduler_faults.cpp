@@ -174,6 +174,7 @@ void TestBurstAllBackpressurePoliciesBounded() {
  */
 void TestPriorityIsolationAndGoodput() {
     const FrameDesc desc{ 32, 32, PixelFormat::RGB888 };
+    const auto base_threads = CurrentThreadCount();
     auto pool = std::make_shared<BufferPool>();
     BufferPoolConfig pcfg;
     pcfg.backend = BufferBackend::Host;
@@ -219,6 +220,8 @@ void TestPriorityIsolationAndGoodput() {
     CHECK(report.priority->high.completed > 0);
     CHECK(report.priority->normal.submitted > 0);
     CHECK(pool->Stats().in_use_slots == 0);
+    // 等待前序线程彻底从 /proc/self/task 回收, 避免污染后续用例的基线采样
+    CHECK(WaitForThreadCount(base_threads));
 }
 
 /**

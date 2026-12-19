@@ -3,10 +3,13 @@
 
 Supports two workflows:
 1. Pipe mode (reads `edgeflow infer` stdout from stdin):
-   ./build/release/edgeflow infer --model ./models/yolov8n.rknn --input ./models/bus.jpg \
+   ./build/release/edgeflow infer -c ./configs/infer_yolov8n.yaml \
      | python3 ./scripts/draw_detections.py --input ./models/bus.jpg --output ./models/bus_det.jpg
 
-2. One-shot mode (invokes `edgeflow infer` automatically):
+2. One-shot mode (invokes `edgeflow infer -c <yaml>` automatically):
+   python3 ./scripts/draw_detections.py \
+     --config ./configs/infer_yolov8n.yaml --input ./models/bus.jpg --output ./models/bus_det.jpg
+   # Or specify --model directly (auto-generates a temporary YAML config):
    python3 ./scripts/draw_detections.py \
      --model ./models/yolov8n.rknn --input ./models/bus.jpg --output ./models/bus_det.jpg
 
@@ -17,10 +20,12 @@ falls back to Pillow (PIL) when available.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Sequence, Tuple
@@ -280,26 +285,42 @@ def run_edgeflow_infer(args: argparse.Namespace) -> str:
     edgeflow_bin = Path(args.edgeflow)
     if not edgeflow_bin.is_file() or not os.access(edgeflow_bin, os.X_OK):
         raise FileNotFoundError(f"edgeflow binary not executable: {edgeflow_bin}")
-    cmd = [
-        str(edgeflow_bin),
-        "infer",
-        "--model",
-        str(args.model),
-        "--input",
-        str(args.input),
-        "--task",
-        "detect",
-    ]
-    if args.preprocess is not None:
-        cmd.extend(["--preprocess", args.preprocess])
-    if args.resize is not None:
-        cmd.extend(["--resize", args.resize])
-    if args.conf_thres is not None:
-        cmd.extend(["--conf-thres", str(args.conf_thres)])
-    if args.iou_thres is not None:
-        cmd.extend(["--iou-thres", str(args.iou_thres)])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if args.config:
+        cmd = [str(edgeflow_bin), "infer", "-c", str(args.config)]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    else:
+        # 仅传入 --model 时生成临时 YAML 配置文件驱动 edgeflow infer
+        lines = [
+            "version: 1",
+            "model:",
+            f"  path: {json.dumps(str(args.model))}",
+            "preprocess:",
+            f"  backend: {args.preprocess or 'auto'}",
+            f"  resize: {args.resize or 'auto'}",
+            "postprocess:",
+            "  task: detect",
+        ]
+        if args.conf_thres is not None:
+            lines.append(f"  conf_threshold: {args.conf_thres}")
+        if args.iou_thres is not None:
+            lines.append(f"  iou_threshold: {args.iou_thres}")
+        lines.extend([
+            "infer:",
+            f"  input: {json.dumps(str(args.input))}",
+        ])
+        with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
+            tmp.write("\n".join(lines) + "\n")
+            tmp_path = tmp.name
+        try:
+            cmd = [str(edgeflow_bin), "infer", "-c", tmp_path]
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
     if proc.returncode != 0:
         sys.stderr.write(proc.stderr)
         raise RuntimeError(f"edgeflow infer exited with code {proc.returncode}")
@@ -316,8 +337,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--input", required=True, help="Input image path (e.g. ./models/bus.jpg)")
     parser.add_argument("--output", required=True, help="Output image path (.png or .jpg)")
     parser.add_argument(
+        "--config",
+        help="Optional EdgeFlow YAML config passed to `edgeflow infer -c`",
+    )
+    parser.add_argument(
         "--model",
-        help="Optional RKNN model path; when set, runs `edgeflow infer` automatically instead of reading stdin",
+        help="Optional RKNN model path; generates a temporary YAML config and runs `edgeflow infer`",
     )
     parser.add_argument(
         "--edgeflow",
@@ -356,7 +381,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     try:
-        if args.model:
+        if args.config or args.model:
             raw_text = run_edgeflow_infer(args)
         elif args.detections_file:
             raw_text = Path(args.detections_file).read_text(encoding="utf-8")

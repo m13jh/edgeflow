@@ -1,7 +1,7 @@
 #include "cmd_infer.h"
 
 #include "cli_common.h"
-#include "edgeflow/core/system_probe.h"
+#include "edgeflow/core/config.h"
 #include "edgeflow/preprocess/preprocessor.h"
 
 #if EDGEFLOW_WITH_RGA
@@ -36,30 +36,6 @@
 
 namespace edgeflow::cli {
 namespace {
-
-struct InferOptions {
-    std::string model_path;
-    std::string input_path;
-    std::size_t warmup = 0;
-    std::size_t runs = 1;
-    std::size_t topk = 5;
-    std::string expected_sha256;
-    std::string task = "auto";
-    std::string resize = "auto";
-    std::string preprocess = "auto";
-    std::string output_mode;
-    bool zero_copy = false;
-    float conf_thres = 0.25f; // 置信度阈值
-    float iou_thres = 0.45f;
-};
-
-bool IsValidResizeMode(std::string_view mode) noexcept {
-    return mode == "auto" || mode == "stretch" || mode == "letterbox";
-}
-
-bool IsValidInferTask(std::string_view task) noexcept {
-    return task == "auto" || task == "classify" || task == "detect";
-}
 
 #if EDGEFLOW_WITH_RKNN
 
@@ -175,7 +151,7 @@ void PrintOutputSummary(std::size_t index, const Tensor& tensor) {
 /**
  * 加载 JPEG 图像与 RKNN 模型, 执行预热与多轮计时推理并输出延迟统计与结果
  */
-int InferImage(const InferOptions& options) {
+int InferImage(const InferConfig& options) {
     const std::string& input_path = options.input_path;
     const std::string& model_path = options.model_path;
     // 1. 加载图片
@@ -407,8 +383,8 @@ int InferImage(const InferOptions& options) {
         DetectionConfig det_config;
         det_config.input_width = model_width;
         det_config.input_height = model_height;
-        det_config.conf_threshold = options.conf_thres;
-        det_config.nms_iou_threshold = options.iou_thres;
+        det_config.conf_threshold = options.conf_threshold;
+        det_config.nms_iou_threshold = options.iou_threshold;
         try {
             status = DecodeYoloV8(output_tensors, det_config, detections);
             if (!status.ok()) {
@@ -487,170 +463,36 @@ int InferImage(const InferOptions& options) {
 } // namespace
 
 int RunInferCommand(int argc, char* argv[]) {
-    if (argc == 3 && std::string_view(argv[2]) == "--help") {
+    constexpr const char* kCmd = "edgeflow infer";
+    std::optional<std::string> config_path;
+    bool show_help = false;
+    if (ParseConfigFlag(argc, argv, kCmd, /*required=*/true, config_path, show_help) != kExitOk) {
+        return kExitUsage;
+    }
+    if (show_help) {
         PrintUsage(std::cout);
         return kExitOk;
     }
-    InferOptions options;
-    std::optional<std::size_t> warmup;
-    std::optional<std::size_t> runs;
-    std::optional<std::size_t> topk;
-    std::optional<std::string> task;
-    std::optional<std::string> resize;
-    std::optional<std::string> preprocess;
-    std::optional<float> conf_thres;
-    std::optional<float> iou_thres;
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view flag(argv[i]);
-        if (flag == "--model" || flag == "--input") {
-            auto& value = (flag == "--model" ? options.model_path : options.input_path);
-            if (!value.empty()) {
-                std::cerr << "edgeflow infer: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                std::cerr << "edgeflow infer: " << flag << " requires a path\n";
-                return kExitUsage;
-            }
-            value = argv[++i];
-        } else if (flag == "--sha256") {
-            if (!options.expected_sha256.empty()) {
-                std::cerr << "edgeflow infer: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            if (i + 1 == argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
-                std::cerr << "edgeflow infer: --sha256 requires a 64-character hex string\n";
-                return kExitUsage;
-            }
-            options.expected_sha256 = argv[++i];
-        } else if (flag == "--warmup" || flag == "--runs" || flag == "--topk") {
-            auto& value = (flag == "--warmup" ? warmup : (flag == "--runs" ? runs : topk));
-            if (value.has_value()) {
-                std::cerr << "edgeflow infer: duplicate option: " << flag << '\n';
-                return kExitUsage;
-            }
-            // 后面的 ParseSize 带有严格的字符校验
-            if (i + 1 == argc) {
-                std::cerr << "edgeflow infer: " << flag << " requires an integer\n";
-                return kExitUsage;
-            }
-            std::size_t parsed = 0;
-            // 如果当前选项不是 --warmup, 但解析出来的数字等于 0
-            if (!ParseSize(argv[++i], parsed) || (flag != "--warmup" && parsed == 0)) {
-                std::cerr << "edgeflow infer: " << flag
-                          << (flag == "--warmup" ? " requires an integer >= 0\n"
-                                                 : " requires an integer >= 1\n");
-                return kExitUsage;
-            }
-            value = parsed;
-        } else if (flag == "--task") {
-            if (task.has_value()) {
-                std::cerr << "edgeflow infer: duplicate option: --task\n";
-                return kExitUsage;
-            }
-            if (i + 1 == argc || !IsValidInferTask(argv[i + 1])) {
-                std::cerr << "edgeflow infer: --task must be one of: auto, classify, detect\n";
-                return kExitUsage;
-            }
-            task = argv[++i];
-        } else if (flag == "--output-mode") {
-            if (!options.output_mode.empty() || i + 1 == argc) {
-                std::cerr << "edgeflow infer: missing or duplicate --output-mode\n";
-                return kExitUsage;
-            }
-            options.output_mode = argv[++i];
-            if (options.output_mode != "float" && options.output_mode != "native") {
-                std::cerr << "edgeflow infer: --output-mode must be float or native\n";
-                return kExitUsage;
-            }
-        } else if (flag == "--zero-copy") {
-            if (options.zero_copy) {
-                std::cerr << "edgeflow infer: duplicate --zero-copy\n";
-                return kExitUsage;
-            }
-            options.zero_copy = true;
-        } else if (flag == "--preprocess") {
-            if (preprocess || i + 1 == argc) {
-                std::cerr << "edgeflow infer: duplicate or missing --preprocess value\n";
-                return kExitUsage;
-            }
-            preprocess = argv[++i];
-            if (*preprocess != "auto" && *preprocess != "rga" && *preprocess != "cpu") {
-                std::cerr << "edgeflow infer: --preprocess must be auto, rga or cpu\n";
-                return kExitUsage;
-            }
-        } else if (flag == "--resize") {
-            if (resize.has_value()) {
-                std::cerr << "edgeflow infer: duplicate option: --resize\n";
-                return kExitUsage;
-            }
-            if (i + 1 == argc || !IsValidResizeMode(argv[i + 1])) {
-                std::cerr << "edgeflow infer: --resize must be one of: auto, stretch, letterbox\n";
-                return kExitUsage;
-            }
-            resize = argv[++i];
-        } else if (flag == "--conf-thres") {
-            if (conf_thres.has_value()) {
-                std::cerr << "edgeflow infer: duplicate option: --conf-thres\n";
-                return kExitUsage;
-            }
-            if (i + 1 == argc) {
-                std::cerr << "edgeflow infer: --conf-thres requires a float in (0.0, 1.0]\n";
-                return kExitUsage;
-            }
-            float parsed = 0.0f;
-            if (!ParseFloat(argv[++i], parsed) || parsed <= 0.0f || parsed > 1.0f) {
-                std::cerr << "edgeflow infer: --conf-thres must be a finite float in (0.0, 1.0]\n";
-                return kExitUsage;
-            }
-            conf_thres = parsed;
-        } else if (flag == "--iou-thres") {
-            if (iou_thres.has_value()) {
-                std::cerr << "edgeflow infer: duplicate option: --iou-thres\n";
-                return kExitUsage;
-            }
-            if (i + 1 == argc) {
-                std::cerr << "edgeflow infer: --iou-thres requires a float in [0.0, 1.0]\n";
-                return kExitUsage;
-            }
-            float parsed = 0.0f;
-            if (!ParseFloat(argv[++i], parsed) || parsed < 0.0f || parsed > 1.0f) {
-                std::cerr << "edgeflow infer: --iou-thres must be a finite float in [0.0, 1.0]\n";
-                return kExitUsage;
-            }
-            iou_thres = parsed;
-        } else {
-            std::cerr << "edgeflow infer: unknown argument: " << flag << '\n';
-            return kExitUsage;
-        }
+
+    ScenarioConfig cfg;
+    if (const int rc = LoadConfigOrReport(kCmd, *config_path, cfg); rc != kExitOk) {
+        return rc;
     }
-    if (options.input_path.empty()) {
-        std::cerr << "edgeflow infer: --input <jpeg> is required\n";
+    const auto* options = std::get_if<InferConfig>(&cfg);
+    if (!options) {
+        std::cerr << kCmd << ": config has no 'infer' section (scenario: " << ConfigScenarioName(cfg) << ")\n";
         return kExitUsage;
     }
-    options.warmup = warmup.value_or(options.warmup);
-    options.runs = runs.value_or(options.runs);
-    options.topk = topk.value_or(options.topk);
-    options.task = task.value_or(options.task);
-    options.resize = resize.value_or(options.resize);
-    options.preprocess = preprocess.value_or(options.preprocess);
-    options.conf_thres = conf_thres.value_or(options.conf_thres);
-    options.iou_thres = iou_thres.value_or(options.iou_thres);
-    if (options.zero_copy && options.preprocess == "cpu") {
-        std::cerr << "edgeflow infer: --zero-copy requires RGA preprocessing\n";
-        return kExitUsage;
-    }
+
+    // 编译期硬件开关检查放在配置校验之后: 配置错误返回 2, 后端未启用返回 1
 #if !EDGEFLOW_WITH_RGA
-    if (options.preprocess == "rga" || options.zero_copy) {
+    if (options->preprocess == "rga" || options->zero_copy) {
         std::cerr << "edgeflow infer: RGA preprocess backend is disabled (EDGEFLOW_WITH_RGA=OFF)\n";
         return kExitHealthFailed;
     }
 #endif
 #if EDGEFLOW_WITH_RKNN
-    if (options.model_path.empty()) {
-        options.model_path = SystemProbe::kDefaultModelPath;
-    }
-    return InferImage(options);
+    return InferImage(*options);
 #else
     std::cerr << "edgeflow infer: RKNN backend is disabled (EDGEFLOW_WITH_RKNN=OFF)\n";
     return kExitHealthFailed;

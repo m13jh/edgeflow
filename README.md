@@ -17,11 +17,11 @@
 
 ```text
 edgeflow/
-├── apps/                 # CLI 入口 (edgeflow: version / doctor / infer / bench)
+├── apps/                 # CLI 入口 (edgeflow: version / doctor / validate / infer / bench)
 ├── benchmarks/           # RK3576 归档 JSON 压测基线与对照程序 (native_rknn_bench / step5_ab)
-├── configs/              # 板端环境基线快照 (device-report.json)
-├── docs/                 # 基线、性能报告与并发探针复盘 (01~05)
-├── include/edgeflow/     # 公共头文件 (core / backend / preprocess / postprocess / metrics)
+├── configs/              # YAML 预设配置文件 (infer / bench) 与板端环境基线快照
+├── docs/                 # 配置使用指南、性能报告与并发探针复盘
+├── include/edgeflow/     # 公共头文件 (core / backend / preprocess / postprocess / scheduler / metrics)
 ├── scripts/              # 设备盘点与检测结果画框脚本 (draw_detections.py)
 ├── src/                  # 模块实现 (core / backend/{rknn,mock} / preprocess/{cpu,rga} / postprocess / telemetry)
 ├── tests/                # 自动化测试 (unit / fault_injection / hardware / integration)
@@ -32,7 +32,7 @@ edgeflow/
 
 - Linux（AArch64 板端或 x86_64 主机）
 - CMake >= 3.20，Ninja，支持 C++17 的编译器（GCC 13+ / Clang）
-- `libjpeg` 开发库（Ubuntu：`libjpeg-dev`）
+- `libjpeg` 与 `yaml-cpp` 开发库（Ubuntu：`libjpeg-dev libyaml-cpp-dev`）
 - 板端启用 RKNN 时需系统预装 `/usr/lib/librknnrt.so`（`2.0.0b0`）
 - 板端启用 RGA 时需系统预装 `librga` 与 `/usr/include/rga/im2d.h`（`1.10.1`）
 - 检测结果画框脚本可选依赖：系统自带 `python3-cairo` + `GdkPixbuf`（或 `Pillow`）
@@ -64,58 +64,57 @@ ctest --test-dir build/offline --output-on-failure
 
 ## CLI 使用示例
 
+EdgeFlow 采用纯 YAML 配置驱动，命令行仅保留 5 个子命令（`version` / `doctor` / `validate` / `infer` / `bench`），完整字段说明与编写示例见 [YAML 配置与 CLI 使用指南](docs/config-reference.md)。
+
 ```bash
 # 查看版本、Git 提交与后端开关
 ./build/release/edgeflow version
 
-# 输出板端设备与环境 JSON 诊断报告
+# 离线静态校验 YAML 配置（检查语法、拼写、范围与跨字段约束）
+./build/release/edgeflow validate -c configs/infer_yolov8n.yaml
+
+# 输出板端设备与环境 JSON 诊断报告（可选 -c 检查指定配置中的模型）
 ./build/release/edgeflow doctor
+./build/release/edgeflow doctor -c configs/infer_yolov8n.yaml
 
-# 图像分类推理（--task auto 自动识别单输出 2D 分类模型，带 SHA-256 校验与 100 次统计）
-./build/release/edgeflow infer \
-  --model /usr/share/model/RK3576/mobilenet_v1.rknn \
-  --input /usr/share/model/dog_224x224.jpg \
-  --warmup 10 --runs 100 --topk 5
+# 图像分类推理（MobileNetV1）
+./build/release/edgeflow infer -c configs/infer_mobilenet.yaml
 
-# YOLOv8 目标检测推理（任意分辨率 RGA Letterbox + DMA-BUF 零拷贝 + 原生 INT8 输出）
-./build/release/edgeflow infer \
-  --model ./models/yolov8n.rknn \
-  --input ./models/bus.jpg \
-  --preprocess auto --resize letterbox --zero-copy --output-mode native \
-  --conf-thres 0.25 --iou-thres 0.45
+# YOLOv8 目标检测推理（RGA Letterbox + DMA-BUF 零拷贝 + 原生 INT8 输出）
+./build/release/edgeflow infer -c configs/infer_yolov8n.yaml
 
 # 一键将 YOLOv8 检测框画回原图保存
 python3 ./scripts/draw_detections.py \
-  --model ./models/yolov8n.rknn \
-  --input ./models/bus.jpg \
+  --config ./configs/infer_yolov8n.yaml \
+  --input  ./models/bus.jpg \
   --output ./models/bus_det.jpg
 
 # CPU vs RGA 预处理压测（1080p NV12 DMA-BUF -> 640x640 Letterbox）
-./build/release/edgeflow bench preprocess \
-  --src 1920x1080 --dst 640x640 --src-format nv12 --memory dmabuf \
-  --resize letterbox --warmup 20 --runs 500 \
-  --output ./benchmarks/local-prep.json
+./build/release/edgeflow bench -c configs/bench_preprocess_1080p_nv12.yaml
 
-# RKNN 硬件压测（10,000 次长稳测试并导出 JSON 报告）
-./build/release/edgeflow bench rknn \
-  --model /usr/share/model/RK3576/mobilenet_v1.rknn \
-  --input /usr/share/model/dog_224x224.jpg \
-  --core-mask auto --warmup 20 --runs 10000 \
-  --output ./benchmarks/local-mobilenet.json
+# RKNN 单上下文万次长稳压测
+./build/release/edgeflow bench -c configs/bench_rknn_mobilenet.yaml
+
+# RK3576 双核并发调度压测（持续吞吐 / 三段式 Burst 洪峰）
+./build/release/edgeflow bench -c configs/bench_scheduler_b5_4w.yaml
+./build/release/edgeflow bench -c configs/bench_scheduler_burst.yaml
 ```
 
 ## 退出码约定
 
 | 退出码 | 含义 |
 |---:|---|
-| `0` | 执行成功（`doctor` 关键设备与模型检查通过） |
-| `1` | 设备不可访问、模型缺失/损坏/SHA-256 不匹配或推理/压测失败 |
-| `2` | 命令行参数错误 |
+| `0` | 执行成功（`validate` 通过、`doctor` 关键设备与模型检查通过） |
+| `1` | 配置文件/模型/输入缺失、后端编译开关未启用、设备不可访问或推理/压测失败 |
+| `2` | 命令行参数错误、YAML 语法错误或配置字段/约束校验失败 |
 
 ## 性能基线与文档
 
+- [YAML 配置与 CLI 使用指南（参数全表与编写示例）](docs/config-reference.md)
 - [01 - RK3576 硬件与 MobileNetV1 推理基线（v0.1.0）](docs/01-baseline.md)
 - [02 - RK3576 RKNN 压测基线与 P1 验收报告（v0.2.0）](docs/02-rknn-benchmark.md)
 - [03 - EdgeFlow 与原生 RKNN C API 公平性能对比报告](docs/03-native-vs-edgeflow.md)
 - [04 - RK3576 RGA 硬件预处理与 DMA-BUF 零拷贝性能报告（v0.3.0）](docs/04-rga-dmabuf-benchmark.md)
 - [05 - RK3576 双核 NPU / RGA 并发探针与内核崩溃事故复盘（P3 Step 0）](docs/05-rk3576-concurrency-probe.md)
+- [08 - RK3576 多路并发调度器设计与验收](docs/08-rk3576-scheduler.md)
+- [09 - P3 双核 NPU 吞吐与背压压测报告](docs/09-p3-dual-npu-backpressure-benchmark.md)

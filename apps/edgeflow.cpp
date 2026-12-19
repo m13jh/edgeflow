@@ -2,12 +2,11 @@
 #include "cmd_bench.h"
 #include "cmd_doctor.h"
 #include "cmd_infer.h"
+#include "cmd_validate.h"
 #include <iostream>
 #include <string_view>
 
-/**
- * CLI 入口, 解析命令行参数并分发到 help / version / doctor / infer / bench 子命令
- */
+// CLI 入口: 解析子命令并分发到 help / version / doctor / validate / infer / bench
 int main(int argc, char* argv[]) {
     using namespace edgeflow::cli;
     if (argc == 1) {
@@ -33,14 +32,17 @@ int main(int argc, char* argv[]) {
         PrintVersion();
         return kExitOk;
     }
+    if (command == "doctor") {
+        return RunDoctorCommand(argc, argv);
+    }
+    if (command == "validate") {
+        return RunValidateCommand(argc, argv);
+    }
     if (command == "infer") {
         return RunInferCommand(argc, argv);
     }
     if (command == "bench") {
         return RunBenchCommand(argc, argv);
-    }
-    if (command == "doctor") {
-        return RunDoctorCommand(argc, argv);
     }
     std::cerr << "edgeflow: unknown command: " << command << '\n';
     PrintUsage(std::cerr);

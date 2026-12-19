@@ -1,9 +1,11 @@
 #include "cmd_doctor.h"
 
 #include "cli_common.h"
+#include "edgeflow/core/config.h"
 #include "edgeflow/core/system_probe.h"
 #include <algorithm>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,9 +14,7 @@ namespace {
 
 constexpr std::string_view kNpuNode = "/dev/dri/renderD129";
 
-/**
- * 采集系统诊断报告并以 JSON 输出, 同时校验 NPU 节点与模型文件可用性
- */
+// 采集系统诊断报告并以 JSON 输出, 同时校验 NPU 节点与模型文件可用性
 int RunDoctor(const std::string& model_path) {
     SystemReport report;
     const Status status = SystemProbe::Collect(report, model_path);
@@ -45,20 +45,35 @@ int RunDoctor(const std::string& model_path) {
 } // namespace
 
 int RunDoctorCommand(int argc, char* argv[]) {
-    if (argc == 2) {
-        return RunDoctor(SystemProbe::kDefaultModelPath);
+    constexpr const char* kCmd = "edgeflow doctor";
+    std::optional<std::string> config_path;
+    bool show_help = false;
+    if (ParseConfigFlag(argc, argv, kCmd, /*required=*/false, config_path, show_help) != kExitOk) {
+        return kExitUsage;
     }
-    if (argc == 3 && std::string_view(argv[2]) == "--help") {
+    if (show_help) {
         PrintUsage(std::cout);
         return kExitOk;
     }
-    if (argc == 4 && std::string_view(argv[2]) == "--model" &&
-        argv[3][0] != '\0') {
-        return RunDoctor(argv[3]);
+
+    std::string model_path = SystemProbe::kDefaultModelPath;
+    if (config_path) {
+        ScenarioConfig cfg;
+        if (const int rc = LoadConfigOrReport(kCmd, *config_path, cfg); rc != kExitOk) {
+            return rc;
+        }
+        // 从任意场景配置中提取 model_path (无模型字段时保持默认路径)
+        if (const auto* d = std::get_if<DoctorConfig>(&cfg)) {
+            model_path = d->model_path;
+        } else if (const auto* in = std::get_if<InferConfig>(&cfg)) {
+            model_path = in->model_path;
+        } else if (const auto* br = std::get_if<BenchRknnConfig>(&cfg)) {
+            model_path = br->model_path;
+        } else if (const auto* bs = std::get_if<BenchSchedulerConfig>(&cfg); bs && !bs->model_path.empty()) {
+            model_path = bs->model_path;
+        }
     }
-    std::cerr << "edgeflow: invalid doctor arguments\n";
-    PrintUsage(std::cerr);
-    return kExitUsage;
+    return RunDoctor(model_path);
 }
 
 } // namespace edgeflow::cli

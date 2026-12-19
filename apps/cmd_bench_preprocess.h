@@ -1,8 +1,10 @@
 #pragma once
 
+#include "edgeflow/core/config.h"
+
 namespace edgeflow::cli {
 
-// 不依赖模型或 RKNN 的预处理压测入口
-int RunBenchPreprocessCommand(int argc, char* argv[]);
+// 执行预处理 CPU vs RGA 压测 (由 YAML 配置驱动)
+int RunBenchPreprocess(const BenchPreprocessConfig& cfg);
 
 } // namespace edgeflow::cli

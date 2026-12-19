@@ -14,12 +14,10 @@
 #endif
 
 #include <algorithm>
-#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <limits>
-#include <set>
 #include <string_view>
 #include <vector>
 
@@ -28,107 +26,48 @@ namespace {
 
 struct Arguments {
     PreprocessBenchmarkOptions options; // 运行配置参数
-    std::string input;                  // 输入
-    std::string output;                 // 输出
+    std::string input;                  // 输入 JPEG 路径
+    std::string output;                 // 输出 JSON 路径
 };
 
-// 解析出宽和高, 1920x1080
-bool ParseShape(std::string_view text, std::uint32_t& width, std::uint32_t& height) {
-    const auto x = text.find('x');
-    std::size_t w, h;
-    if (x == text.npos || !ParseSize(text.substr(0, x), w) || !ParseSize(text.substr(x + 1), h) || !w || !h ||
-        w > UINT32_MAX || h > UINT32_MAX)
-        return false;
-    width = static_cast<std::uint32_t>(w);
-    height = static_cast<std::uint32_t>(h);
-    return true;
-}
-
-// 数据格式
-PixelFormat ParseFormat(std::string_view value) {
-    if (value == "rgb888")
+// 将配置中的像素格式字符串转换为强类型枚举
+PixelFormat ToPixelFormat(std::string_view value) noexcept {
+    if (value == "rgb888") {
         return PixelFormat::RGB888;
-    if (value == "bgr888")
+    }
+    if (value == "bgr888") {
         return PixelFormat::BGR888;
-    if (value == "rgba8888")
+    }
+    if (value == "rgba8888") {
         return PixelFormat::RGBA8888;
-    if (value == "nv12")
-        return PixelFormat::NV12;
-    return PixelFormat::Unknown;
+    }
+    return PixelFormat::NV12;
 }
 
-// 解析参数 edgeflow bench preprocess --src 1920x1080 --runs 1000
-Status ParseArguments(int argc, char* argv[], Arguments& args) {
+// 将已校验的 YAML 配置转换为预处理压测参数
+Status BuildArguments(const BenchPreprocessConfig& cfg, Arguments& args) {
     auto& opt = args.options;
-    auto& cfg = opt.config;
-    auto& src = opt.src_desc;
-    std::set<std::string_view> seen;
-    for (int i = 3; i < argc; i += 2) {
-        const std::string_view flag(argv[i]);
-        // edgeflow bench preprocess --runs 1000 --runs 2000 直接报错
-        if (!seen.insert(flag).second) {
-            return Status::InvalidArgument("duplicate option: " + std::string(flag));
-        }
-        if (i + 1 == argc || !argv[i + 1][0] || argv[i + 1][0] == '-') {
-            return Status::InvalidArgument("missing or invalid value for " + std::string(flag));
-        }
-        const std::string_view value(argv[i + 1]);
-        bool valid = true;
-        if (flag == "--src") {
-            valid = ParseShape(value, src.width, src.height);
-        } else if (flag == "--dst") {
-            valid = ParseShape(value, cfg.dst_width, cfg.dst_height);
-        } else if (flag == "--input") {
-            args.input = value;
-        } else if (flag == "--output") {
-            args.output = value;
-        } else if (flag == "--src-format") {
-            src.format = ParseFormat(value);
-            valid = src.format != PixelFormat::Unknown;
-        } else if (flag == "--dst-format") {
-            cfg.dst_format = ParseFormat(value);
-            valid = cfg.dst_format == PixelFormat::RGB888 || cfg.dst_format == PixelFormat::BGR888;
-        } else if (flag == "--resize") {
-            valid = value == "stretch" || value == "letterbox";
-            cfg.resize_mode = value == "stretch" ? ResizeMode::Stretch : ResizeMode::Letterbox;
-        } else if (flag == "--memory") {
-            valid = value == "host" || value == "dmabuf";
-            opt.src_memory = value;
-        } else if (flag == "--backend") {
-            valid = value == "both" || value == "cpu" || value == "rga";
-            opt.requested_backends = value;
-        } else if (flag == "--warmup")
-            valid = ParseSize(value, opt.warmup_runs);
-        else if (flag == "--runs") {
-            valid = ParseSize(value, opt.timed_runs) && opt.timed_runs > 0;
-        } else {
-            return Status::InvalidArgument("unknown option: " + std::string(flag));
-        }
-        if (!valid) {
-            return Status::InvalidArgument("invalid value for " + std::string(flag));
-        }
-    }
-    // 指定了真实图片, 就不能再手动指定模拟图像的尺寸和格式
-    if (!args.input.empty() && (seen.count("--src") || seen.count("--src-format"))) {
-        return Status::InvalidArgument("--input conflicts with --src and --src-format");
-    }
-    // CpuPreprocessor 仅支持 Host 帧, 避免 --memory dmabuf --backend cpu 产出失真报告
-    if (opt.src_memory == "dmabuf" && opt.requested_backends == "cpu") {
-        return Status::InvalidArgument("--memory dmabuf requires RGA backend (--backend rga or both)");
-    }
-    std::error_code ec;
-    // 防止覆盖输入文件 "models/bus.jpg", "./models/bus.jpg"
-    if (!args.input.empty() && !args.output.empty() && std::filesystem::equivalent(args.input, args.output, ec)) {
-        return Status::InvalidArgument("--input and --output refer to the same file");
-    }
-    if (opt.timed_runs > std::vector<double>().max_size() || opt.warmup_runs > std::numeric_limits<std::size_t>::max() - opt.timed_runs) {
+    opt.src_desc = { cfg.src.width, cfg.src.height, ToPixelFormat(cfg.src.format) };
+    opt.config.dst_width = cfg.dst.width;
+    opt.config.dst_height = cfg.dst.height;
+    opt.config.dst_format = ToPixelFormat(cfg.dst.format);
+    opt.config.resize_mode = (cfg.resize == "stretch") ? ResizeMode::Stretch : ResizeMode::Letterbox;
+    opt.src_memory = cfg.src_memory;
+    opt.requested_backends = cfg.backends;
+    opt.warmup_runs = cfg.warmup;
+    opt.timed_runs = cfg.runs;
+    args.input = cfg.input_path;
+    args.output = cfg.output_path;
+
+    if (opt.timed_runs > std::vector<double>().max_size() ||
+        opt.warmup_runs > std::numeric_limits<std::size_t>::max() - opt.timed_runs) {
         return Status::InvalidArgument("run count overflow");
     }
-    auto status = src.Validate();
-    if (!status.ok()) {
-        return status;
+    Status st = opt.src_desc.Validate();
+    if (!st.ok()) {
+        return st;
     }
-    return cfg.Validate();
+    return opt.config.Validate();
 }
 
 // 生成模拟测试图像
@@ -352,19 +291,15 @@ void PrintSummary(const PreprocessBenchmarkReport& report) {
 
 } // namespace
 
-int RunBenchPreprocessCommand(int argc, char* argv[]) try {
-    if (argc == 4 && (std::string_view(argv[3]) == "--help" || std::string_view(argv[3]) == "-h")) {
-        PrintUsage(std::cout);
-        return kExitOk;
-    }
+int RunBenchPreprocess(const BenchPreprocessConfig& cfg) try {
     Arguments args;
-    Status st = ParseArguments(argc, argv, args);
+    Status st = BuildArguments(cfg, args);
     if (!st.ok()) {
         return Fail(st, kExitUsage);
     }
 #if !EDGEFLOW_WITH_RGA
     if (args.options.requested_backends != "cpu") {
-        return Fail(Status::Unsupported("RGA backend is disabled; use --backend cpu"), kExitHealthFailed);
+        return Fail(Status::Unsupported("RGA backend is disabled; set bench.backends: cpu"), kExitHealthFailed);
     }
 #endif
     PreprocessBenchmarkReport report;

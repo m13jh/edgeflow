@@ -1,0 +1,20 @@
+# MobileNetV1 图像分类推理配置
+version: 1
+
+model:
+  path: /usr/share/model/RK3576/mobilenet_v1.rknn
+  output_mode: float # float | native
+  zero_copy: false
+
+preprocess:
+  backend: auto # auto | rga | cpu
+  resize: stretch # 分类默认 stretch
+
+postprocess:
+  task: classify
+  topk: 5
+
+infer:
+  input: /usr/share/model/dog_224x224.jpg
+  warmup: 10
+  runs: 100

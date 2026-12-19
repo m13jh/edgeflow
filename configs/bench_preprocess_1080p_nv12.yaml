@@ -1,0 +1,21 @@
+# 预处理 CPU vs RGA 对照压测配置 (1080p NV12 DMA-BUF -> 640x640 Letterbox)
+version: 1
+
+preprocess:
+  resize: letterbox # letterbox | stretch
+  src:
+    width: 1920
+    height: 1080
+    format: nv12 # rgb888 | bgr888 | rgba8888 | nv12
+    memory: dmabuf # host | dmabuf
+  dst:
+    width: 640
+    height: 640
+    format: rgb888 # rgb888 | bgr888
+
+bench:
+  target: preprocess
+  backends: both # both | cpu | rga
+  warmup: 20
+  runs: 500
+  output: ""

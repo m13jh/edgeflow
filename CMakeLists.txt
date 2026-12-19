@@ -15,6 +15,10 @@ option(EDGEFLOW_USE_BUNDLED_RKNN "Prefer bundled third_party/rknn/lib/<arch>/lib
 # 3. 查找公共依赖
 find_package(JPEG REQUIRED) # 图像库
 find_package(Threads REQUIRED) # 线程库
+find_package(yaml-cpp REQUIRED) # yaml 库
+if (NOT TARGET yaml-cpp::yaml-cpp AND TARGET yaml-cpp)
+    add_library(yaml-cpp::yaml-cpp ALIAS yaml-cpp)
+endif()
 
 # 4. 获取当前 Git Commit
 execute_process(
@@ -53,6 +57,7 @@ add_library(edgeflow_core STATIC
     src/scheduler/request.cpp
     src/scheduler/bounded_queue.cpp
     src/scheduler/scheduler.cpp
+    src/core/config.cpp
 )
 
 target_include_directories(edgeflow_core
@@ -64,6 +69,7 @@ target_include_directories(edgeflow_core
 target_link_libraries(edgeflow_core
     PRIVATE
         JPEG::JPEG
+        yaml-cpp::yaml-cpp 
     PUBLIC
         Threads::Threads
 )
@@ -175,6 +181,7 @@ add_executable(edgeflow
     apps/edgeflow.cpp
     apps/cli_common.cpp
     apps/cmd_doctor.cpp
+    apps/cmd_validate.cpp
     apps/cmd_infer.cpp
     apps/cmd_bench.cpp
     apps/cmd_bench_preprocess.cpp
@@ -243,6 +250,19 @@ target_link_libraries(edgeflow_unit_tests
 add_test(
     NAME edgeflow_unit_tests
     COMMAND edgeflow_unit_tests
+)
+
+add_executable(edgeflow_config_tests
+    tests/unit/test_config.cpp
+)
+
+target_link_libraries(edgeflow_config_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_config_tests
+    COMMAND edgeflow_config_tests
 )
 
 add_executable(edgeflow_preprocess_tests

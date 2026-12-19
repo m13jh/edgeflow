@@ -1,0 +1,13 @@
+# RKNN 单上下文万次长稳压测配置 (MobileNetV1)
+version: 1
+
+model:
+  path: /usr/share/model/RK3576/mobilenet_v1.rknn
+  core_mask: auto # auto | 0 | 1 | 0_1
+
+bench:
+  target: rknn
+  input: /usr/share/model/dog_224x224.jpg
+  warmup: 20
+  runs: 10000
+  output: "" # 为空则输出到 stdout
