@@ -95,8 +95,23 @@ check_exit 2 infer --input a.jpg --preprocess cpu --zero-copy
 check_exit 0 bench --help
 check_exit 0 bench rknn --help
 check_exit 0 bench preprocess --help
+check_exit 0 bench scheduler --help
 check_exit 2 bench
 check_exit 2 bench unknown
+check_exit 2 bench scheduler --backend gpu
+check_exit 2 bench scheduler --npu-mode invalid
+check_exit 2 bench scheduler --workers 0
+check_exit 2 bench scheduler --core-masks 0,2
+check_exit 2 bench scheduler --core-masks 0,1 --workers 2
+check_exit 2 bench scheduler --context-mode invalid
+check_exit 2 bench scheduler --backpressure magic
+check_exit 2 bench scheduler --workload random
+check_exit 2 bench scheduler --high-priority-pct 51
+check_exit 2 bench scheduler --requests 0
+check_exit 2 bench scheduler --queue-size 0
+check_exit 2 bench scheduler --preprocess cpu --zero-copy
+check_exit 2 bench scheduler --backend rknn --output-mode native --bind-native-outputs
+check_exit 2 bench scheduler --output
 check_exit 2 bench rknn --runs 0
 check_exit 2 bench rknn --warmup -1
 check_exit 2 bench rknn --core-mask invalid
@@ -176,6 +191,77 @@ assert type(rss_delta) is int and abs(rss_delta) <= 1024"; then
         echo "[FAIL] edgeflow bench preprocess overwrote --input file" >&2
         failures=$((failures + 1))
     fi
+
+    # 离线与板端均可用的 bench scheduler mock 回归校验（含 burst / priority / deadline / SIGTERM / 只读目录）
+    sched_sustained_json=$("$EDGEFLOW" bench scheduler --backend mock --workers 2 --streams 2 --inflight 4 --queue-size 8 --backpressure block --workload sustained --warmup 2 --requests 20 --mock-delay-us 200 --src 64x64 --src-format rgb888 --mock-dst-size 32)
+    if printf '%s' "$sched_sustained_json" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+assert 'environment' in d and d['environment']['rknn_runtime_source'] == 'mock'
+assert d['options']['backend'] == 'mock' and d['options']['workload'] == 'sustained'
+c = d['results']['counts']
+assert c['submitted'] == 20 and c['completed'] == 20
+assert c['conservation_ok'] is True and c['scheduler_metrics_match'] is True
+assert c['in_flight_after'] == 0 and c['queue_current_size_after'] == 0 and c['live_frames_after'] == 0
+assert d['process']['delta']['open_fds_delta'] == 0
+assert d['results']['throughput']['completed_fps'] > 0"; then
+        echo "[PASS] edgeflow bench scheduler --backend mock sustained JSON validated"
+    else
+        echo "[FAIL] edgeflow bench scheduler mock sustained JSON validation failed" >&2
+        echo "$sched_sustained_json" >&2
+        failures=$((failures + 1))
+    fi
+
+    sched_burst_json=$("$EDGEFLOW" bench scheduler --backend mock --workers 2 --streams 4 --queue-size 8 --backpressure drop_oldest --workload burst --steady-fps 120 --burst-fps 1600 --steady-ms 100 --burst-ms 200 --recovery-ms 120 --deadline-ms 40 --high-priority-pct 15 --warmup 2 --mock-delay-us 3000 --src 64x64 --src-format rgb888 --mock-dst-size 32)
+    if printf '%s' "$sched_burst_json" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+assert d['options']['workload'] == 'burst' and d['options']['backpressure'] == 'drop_oldest'
+c = d['results']['counts']
+assert c['conservation_ok'] is True and c['scheduler_metrics_match'] is True
+assert c['queue_peak_size'] <= 8 and c['live_frames_after'] == 0
+assert 'goodput' in d['results'] and d['results']['goodput']['deadline_ms'] == 40
+assert 'priority_breakdown' in d['results'] and d['results']['priority_breakdown']['high']['submitted'] > 0
+assert 'burst_phases' in d['results'] and 'steady' in d['results']['burst_phases'] and 'burst' in d['results']['burst_phases'] and 'recovery' in d['results']['burst_phases']
+assert d['process']['delta']['open_fds_delta'] == 0"; then
+        echo "[PASS] edgeflow bench scheduler --backend mock burst + priority + deadline JSON validated"
+    else
+        echo "[FAIL] edgeflow bench scheduler mock burst JSON validation failed" >&2
+        echo "$sched_burst_json" >&2
+        failures=$((failures + 1))
+    fi
+
+    # 磁盘只读/不可写路径故障注入：--output 写入只读目录必须返回退出码 1
+    ro_dir="$tmp_dir/readonly_out"
+    mkdir -p "$ro_dir"
+    chmod 555 "$ro_dir"
+    if [ "$(id -u)" -ne 0 ]; then
+        check_exit 1 bench scheduler --backend mock --workers 1 --streams 1 --warmup 0 --requests 4 --mock-delay-us 100 --src 32x32 --src-format rgb888 --mock-dst-size 32 --output "$ro_dir/report.json"
+    else
+        check_exit 1 bench scheduler --backend mock --workers 1 --streams 1 --warmup 0 --requests 4 --mock-delay-us 100 --src 32x32 --src-format rgb888 --mock-dst-size 32 --output "$tmp_dir/missing_dir/report.json"
+    fi
+    chmod 755 "$ro_dir"
+
+    # CLI 级 SIGTERM 优雅退出验证
+    sigterm_json="$tmp_dir/sigterm_sched.json"
+    "$EDGEFLOW" bench scheduler --backend mock --workers 2 --streams 4 --inflight 4 --queue-size 4 --backpressure block --workload sustained --warmup 0 --requests 5000 --mock-delay-us 20000 --src 32x32 --src-format rgb888 --mock-dst-size 32 --output "$sigterm_json" >/dev/null 2>&1 &
+    sched_pid=$!
+    sleep 0.15
+    kill -TERM "$sched_pid" 2>/dev/null || true
+    if wait "$sched_pid" && python3 -c "import json, sys
+d = json.load(open(sys.argv[1]))
+c = d['results']['counts']
+assert c['interrupted_by_signal'] is True
+assert c['conservation_ok'] is True
+assert c['in_flight_after'] == 0 and c['queue_current_size_after'] == 0 and c['live_frames_after'] == 0
+assert d['process']['delta']['open_fds_delta'] == 0" "$sigterm_json"; then
+        echo "[PASS] edgeflow bench scheduler handled SIGTERM gracefully with valid JSON"
+    else
+        echo "[FAIL] edgeflow bench scheduler SIGTERM graceful shutdown check failed" >&2
+        failures=$((failures + 1))
+    fi
+fi
+
+if [ "$rknn_enabled" -eq 0 ]; then
+    check_exit 1 bench scheduler --backend rknn --requests 4
 fi
 
 if [ "$rga_enabled" -eq 0 ]; then
@@ -356,6 +442,26 @@ if [ "$rknn_enabled" -eq 1 ] && [ -r "$yolo_model" ] && [ -r "$bus_jpg" ] && [ -
             echo "[FAIL] edgeflow infer yolov8n --zero-copy --output-mode native check failed" >&2
             echo "$yolo_dma_out" >&2
             failures=$((failures + 1))
+        fi
+
+        if command -v python3 >/dev/null 2>&1; then
+            sched_rknn_json=$("$EDGEFLOW" bench scheduler --backend rknn --model "$yolo_model" --npu-mode dual_core --zero-copy --output-mode native --bind-native-outputs --streams 2 --inflight 4 --queue-size 16 --warmup 4 --requests 12)
+            if printf '%s' "$sched_rknn_json" | python3 -c "import json, sys
+d = json.load(sys.stdin)
+env = d['environment']
+assert env['rknn_sdk_version'] and env['rknn_driver_version']
+assert env['npu_freq_mhz'] is not None and env['npu_governor']
+c = d['results']['counts']
+assert c['submitted'] == 12 and c['completed'] == 12 and c['conservation_ok'] is True and c['scheduler_metrics_match'] is True
+bp = d['results']['backend_profile']
+assert bp['bound_outputs_enabled'] is True and bp['dma_bindings_total'] == 2 and bp['rga_fallbacks_total'] == 0
+assert d['process']['delta']['open_fds_delta'] == 0"; then
+                echo "[PASS] edgeflow bench scheduler RKNN dual_core + DMA + bound NEON JSON validated"
+            else
+                echo "[FAIL] edgeflow bench scheduler RKNN dual_core JSON validation failed" >&2
+                echo "$sched_rknn_json" >&2
+                failures=$((failures + 1))
+            fi
         fi
     fi
 

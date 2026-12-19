@@ -2,6 +2,7 @@
 
 #include "cli_common.h"
 #include "cmd_bench_preprocess.h"
+#include "cmd_bench_scheduler.h"
 #include "edgeflow/core/system_probe.h"
 #include <cstddef>
 #include <iostream>
@@ -198,7 +199,7 @@ int BenchRknn(const BenchRknnCliOptions& cli_options) {
 
 int RunBenchCommand(int argc, char* argv[]) {
     if (argc == 2) {
-        std::cerr << "edgeflow bench: missing benchmark target (expected: rknn, preprocess)\n";
+        std::cerr << "edgeflow bench: missing benchmark target (expected: rknn, preprocess, scheduler)\n";
         PrintUsage(std::cerr);
         return kExitUsage;
     }
@@ -210,9 +211,12 @@ int RunBenchCommand(int argc, char* argv[]) {
     if (target == "preprocess") {
         return RunBenchPreprocessCommand(argc, argv);
     }
+    if (target == "scheduler") {
+        return RunBenchSchedulerCommand(argc, argv);
+    }
     if (target != "rknn") {
         std::cerr << "edgeflow bench: unknown benchmark target: " << target
-                  << " (expected: rknn, preprocess)\n";
+                  << " (expected: rknn, preprocess, scheduler)\n";
         return kExitUsage;
     }
     if (argc == 4 && (std::string_view(argv[3]) == "--help" || std::string_view(argv[3]) == "-h")) {

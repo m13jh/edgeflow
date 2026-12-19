@@ -1,0 +1,125 @@
+{
+  "environment": {
+    "edgeflow_version": "0.3.0",
+    "git_commit": "825783c",
+    "build_type": "Release",
+    "target_arch": "aarch64",
+    "with_rknn": true,
+    "with_rga": true,
+    "os_release": "Ubuntu 24.04.3 LTS",
+    "kernel_release": "6.1.75",
+    "hostname": "kickpi",
+    "mem_total_mib": 3897.8515625,
+    "mem_available_mib": 2345.89453125,
+    "npu_freq_mhz": 950,
+    "npu_governor": "performance",
+    "cpu0_freq_mhz": 2016,
+    "cpu0_governor": "performance",
+    "cpu4_freq_mhz": 2208,
+    "cpu4_governor": "performance",
+    "dmc_freq_mhz": 2736,
+    "dmc_governor": "performance",
+    "rknn_sdk_version": "2.5.0 (74ea630ce8@2026-09-30T09:41:17)",
+    "rknn_driver_version": "0.9.7",
+    "rknn_runtime_source": "bundled",
+    "rknn_runtime_path": "/home/kickpi/project/edgeflow/third_party/rknn/lib/aarch64/librknnrt.so",
+    "rga_api_version": "/usr/lib/aarch64-linux-gnu/librga.so.2.1.0"
+  },
+  "options": {
+    "backend": "rknn",
+    "model_path": "./models/yolov8n.rknn",
+    "model_sha256": "d11a916b23b962c270d0b0fe7d9acd74e9e955dd9c01909e40adf5561f0d9840",
+    "model_load_ms": 108.704167,
+    "load_vm_rss_delta_kib": 15180,
+    "workers": 2,
+    "core_masks": ["0", "1"],
+    "context_mode": "dup",
+    "output_mode": "native",
+    "bind_native_outputs": true,
+    "preprocess": "rga",
+    "resize_mode": "letterbox",
+    "src_width": 1920,
+    "src_height": 1080,
+    "src_format": "NV12",
+    "src_memory": "dmabuf",
+    "zero_copy": true,
+    "streams": 2,
+    "inflight_per_stream": 4,
+    "queue_capacity": 16,
+    "backpressure": "block",
+    "workload": "sustained",
+    "warmup_requests": 40,
+    "timed_requests": 5000,
+    "deadline_ms": 0,
+    "high_priority_pct": 0
+  },
+  "results": {
+    "throughput": {
+      "total_wall_ms": 37156.079643,
+      "completed_fps": 134.567479885946,
+      "submitted_fps": 134.567479885946
+    },
+    "counts": {
+      "target_requests": 5000,
+      "submitted": 5000,
+      "completed": 5000,
+      "failed": 0,
+      "cancelled": 0,
+      "timed_out": 0,
+      "dropped": 0,
+      "rejected": 0,
+      "paced_skipped": 0,
+      "drop_rate_pct": 0,
+      "conservation_ok": true,
+      "scheduler_metrics_match": true,
+      "interrupted_by_signal": false,
+      "in_flight_after": 0,
+      "queue_current_size_after": 0,
+      "queue_peak_size": 16,
+      "live_frames_after": 0,
+      "peak_live_frames": 8
+    },
+    "queue_stats": {
+      "pushed_count": 5000,
+      "popped_count": 5000,
+      "rejected_count": 0,
+      "dropped_oldest_count": 0,
+      "dropped_newest_count": 0,
+      "expired_count": 0,
+      "cancelled_count": 0,
+      "aborted_count": 0,
+      "peak_size": 16
+    },
+    "latency": {
+      "queue_wait": {"min_ms": 0.062417, "mean_ms": 44.4699381908001, "p50_ms": 44.058583, "p95_ms": 46.889792, "p99_ms": 47.775584, "max_ms": 50.246, "throughput_fps": 22.4871011897849},
+      "preprocess": {"min_ms": 2.209666, "mean_ms": 2.72661509719999, "p50_ms": 2.728833, "p95_ms": 2.911416, "p99_ms": 4.207, "max_ms": 5.62975, "throughput_fps": 366.755102701117},
+      "infer": {"min_ms": 11.646542, "mean_ms": 12.0954779246, "p50_ms": 11.952791, "p95_ms": 12.7925, "p99_ms": 12.987916, "max_ms": 15.866375, "throughput_fps": 82.6755260299538},
+      "total": {"min_ms": 14.543375, "mean_ms": 59.30651233, "p50_ms": 58.757125, "p95_ms": 62.523125, "p99_ms": 63.657126, "max_ms": 66.536458, "throughput_fps": 16.8615546710231},
+      "all_terminal_total": {"min_ms": 14.543375, "mean_ms": 59.30651233, "p50_ms": 58.757125, "p95_ms": 62.523125, "p99_ms": 63.657126, "max_ms": 66.536458, "throughput_fps": 16.8615546710231}
+    },
+    "backend_profile": {
+      "bound_outputs_enabled": true,
+      "prepare_mean_ms": 0.0156496660000001,
+      "run_mean_ms": 11.1212886194,
+      "fetch_mean_ms": 0.9510306182,
+      "dma_bindings_total": 2,
+      "rga_runs_total": 5000,
+      "rga_fallbacks_total": 0
+    },
+    "circuit_breaker": {
+      "circuit_open": false,
+      "backend_timeouts": 0,
+      "circuit_reason": ""
+    }
+  },
+  "process": {
+    "before": {"vm_rss_kib": 37024, "vm_hwm_kib": 37024, "open_fds": 42, "cpu_user_ms": 150.781, "cpu_sys_ms": 61.127},
+    "after": {"vm_rss_kib": 37672, "vm_hwm_kib": 37672, "open_fds": 42, "cpu_user_ms": 6245.084, "cpu_sys_ms": 3684.008},
+    "delta": {"vm_rss_delta_kib": 648, "peak_vm_hwm_kib": 37672, "open_fds_delta": 0, "cpu_user_ms": 6094.303, "cpu_sys_ms": 3622.881, "cpu_total_ms": 9717.184, "cpu_usage_pct": 26.1523392493607}
+  },
+  "telemetry": {
+    "before": {"npu_frequency_mhz": 950, "npu_temperature_c": 51.769, "soc_temperature_c": 52.692, "npu_load_pct": null},
+    "active": {"npu_frequency_mhz": 950, "npu_temperature_c": 59.153, "soc_temperature_c": 58.23, "npu_load_pct": null},
+    "after": {"npu_frequency_mhz": 950, "npu_temperature_c": 60.076, "soc_temperature_c": 59.153, "npu_load_pct": null}
+  }
+}

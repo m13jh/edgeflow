@@ -43,6 +43,7 @@ add_library(edgeflow_core STATIC
     src/core/process_probe.cpp
     src/telemetry/benchmark.cpp
     src/telemetry/preprocess_benchmark.cpp
+    src/telemetry/scheduler_benchmark.cpp
     src/postprocess/detection.cpp
     src/preprocess/frame.cpp
     src/preprocess/preprocessor.cpp
@@ -177,6 +178,7 @@ add_executable(edgeflow
     apps/cmd_infer.cpp
     apps/cmd_bench.cpp
     apps/cmd_bench_preprocess.cpp
+    apps/cmd_bench_scheduler.cpp
 )
 
 target_link_libraries(edgeflow
@@ -333,6 +335,20 @@ add_test(
     NAME edgeflow_fault_injection_tests
     COMMAND edgeflow_fault_injection_tests
 )
+
+add_executable(edgeflow_scheduler_fault_tests
+    tests/fault_injection/test_scheduler_faults.cpp
+)
+
+target_link_libraries(edgeflow_scheduler_fault_tests
+    PRIVATE edgeflow_core
+)
+
+add_test(
+    NAME edgeflow_scheduler_fault_tests
+    COMMAND edgeflow_scheduler_fault_tests
+)
+set_tests_properties(edgeflow_scheduler_fault_tests PROPERTIES TIMEOUT 120)
 
 if (EDGEFLOW_WITH_RKNN)
     add_executable(edgeflow_rknn_tests
