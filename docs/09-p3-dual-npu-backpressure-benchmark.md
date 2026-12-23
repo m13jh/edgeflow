@@ -10,7 +10,7 @@
 
 ## 1. 测试环境状态与测量口径（实测快照）
 
-> **重要口径声明**：本次全部 19 份 JSON 基线均由 `edgeflow bench scheduler` 自动采集 `environment` 快照并写入文件。与 P1/P2 归档（`librknnrt 2.0.0b0` + 默认调频）不同，本次压测运行在 **工程内置 `librknnrt 2.5.0`（RUNPATH 隔离，未触碰系统 `/usr/lib/librknnrt.so` `2.0.0b0`）+ 全锁频 `performance` 策略** 下，用于消除 DVFS 调频波动并准确评估运行时与调度架构的真实能力。
+> **重要口径声明**：本次全部 19 份 JSON 基线均由调度器压测引擎（现已统一收敛至 `edgeflow bench -c <config.yaml>`，`bench.target: scheduler`）自动采集 `environment` 快照并写入文件。与 P1/P2 归档（`librknnrt 2.0.0b0` + 默认调频）不同，本次压测运行在 **工程内置 `librknnrt 2.5.0`（RUNPATH 隔离，未触碰系统 `/usr/lib/librknnrt.so` `2.0.0b0`）+ 全锁频 `performance` 策略** 下，用于消除 DVFS 调频波动并准确评估运行时与调度架构的真实能力。
 
 | 维度 | 实测环境状态（2026-12-18） |
 |---|---|
@@ -113,35 +113,62 @@
 
 ## 5. 复现命令与故障注入验收
 
+EdgeFlow CLI 已统一为纯 YAML 配置驱动（完整字段说明见 [config-reference.md](config-reference.md)），可直接复用仓库内置预设配置复现关键基线：
+
 ```bash
-# 1. B4 vs B5 核心 5,000 帧对比（自动采集完整 environment 状态）
-./build/release/edgeflow bench scheduler --backend rknn --model ./models/yolov8n.rknn \
-  --npu-mode core0_1 --workers 1 --zero-copy --output-mode native --bind-native-outputs \
-  --streams 4 --inflight 4 --queue-size 16 --warmup 40 --requests 5000 \
-  --output ./benchmarks/b4_yolov8n_s4_core01_5k.json
+# 1. 最佳吞吐点 4W bound+NEON（5,000 帧，实测 178.25 FPS）
+./build/release/edgeflow validate -c ./configs/bench_scheduler_b5_4w.yaml
+./build/release/edgeflow bench    -c ./configs/bench_scheduler_b5_4w.yaml
 
-./build/release/edgeflow bench scheduler --backend rknn --model ./models/yolov8n.rknn \
-  --npu-mode dual_core --workers 2 --context-mode dup --zero-copy --output-mode native --bind-native-outputs \
-  --streams 4 --inflight 4 --queue-size 16 --warmup 40 --requests 5000 \
-  --output ./benchmarks/b5_yolov8n_s4_dual_dup_5k.json
+# 2. 三段式 Burst 洪峰背压（drop_oldest）+ 120 ms SLA + 15% 高优隔离
+./build/release/edgeflow validate -c ./configs/bench_scheduler_burst.yaml
+./build/release/edgeflow bench    -c ./configs/bench_scheduler_burst.yaml
+```
 
-# 2. 最佳吞吐点 4W bound+NEON（5,000 帧，实测 178.25 FPS）
-./build/release/edgeflow bench scheduler --backend rknn --model ./models/yolov8n.rknn \
-  --npu-mode dual_core --workers 4 --context-mode dup --zero-copy --output-mode native --bind-native-outputs \
-  --streams 4 --inflight 4 --queue-size 32 --warmup 40 --requests 5000 \
-  --output ./benchmarks/b5_yolov8n_4w_bound_5k.json
+若需单独复现 **B4（`1W CORE_0_1`）vs B5（`2W dup`）** 5,000 帧对照并将结果写入指定 JSON 文件，可复制 [`configs/bench_scheduler_b5_4w.yaml`](../configs/bench_scheduler_b5_4w.yaml) 并调整 `scheduler` 与 `bench.output` 字段（或在临时配置中覆盖）：
 
-# 3. 三段式 Burst 背压 + 优先级隔离 + Goodput
-./build/release/edgeflow bench scheduler --backend rknn --model ./models/yolov8n.rknn \
-  --npu-mode dual_core --workers 2 --context-mode dup --zero-copy --output-mode native --bind-native-outputs \
-  --streams 4 --queue-size 16 --workload burst --steady-fps 80 --burst-fps 320 \
-  --steady-ms 5000 --burst-ms 12000 --recovery-ms 8000 --warmup 40 \
-  --backpressure drop_oldest --deadline-ms 120 --high-priority-pct 15 \
-  --output ./benchmarks/bp_burst_priority_mix_dl120.json
+```bash
+# 3. B4 基线（1W CORE_0_1, queue_size=16, 5,000 帧）
+cat <<'EOF' > /tmp/b4_yolov8n_s4_core01_5k.yaml
+version: 1
+model:
+  path: ./models/yolov8n.rknn
+  backend: rknn
+  output_mode: native
+  zero_copy: true
+  bind_native_outputs: true
+  run_timeout_ms: 5000
+preprocess:
+  backend: rga
+  resize: auto
+  src: { width: 1920, height: 1080, format: nv12, memory: dmabuf }
+scheduler:
+  npu_mode: core0_1
+  workers: 1
+  queue_size: 16
+  backpressure: block
+bench:
+  target: scheduler
+  workload: sustained
+  streams: 4
+  inflight: 4
+  warmup: 40
+  requests: 5000
+  output: ./benchmarks/b4_yolov8n_s4_core01_5k.json
+EOF
+./build/release/edgeflow bench -c /tmp/b4_yolov8n_s4_core01_5k.yaml
+
+# 4. B5 基线（2W dup 各绑单核, queue_size=16, 5,000 帧）
+#    将上述配置中 scheduler.npu_mode 改为 dual_core、workers 改为 2、context_mode 设为 dup 即可
+sed -e 's/npu_mode: core0_1/npu_mode: dual_core/' \
+    -e 's/workers: 1/workers: 2\n  context_mode: dup/' \
+    -e 's/b4_yolov8n_s4_core01_5k.json/b5_yolov8n_s4_dual_dup_5k.json/' \
+    /tmp/b4_yolov8n_s4_core01_5k.yaml > /tmp/b5_yolov8n_s4_dual_dup_5k.yaml
+./build/release/edgeflow bench -c /tmp/b5_yolov8n_s4_dual_dup_5k.yaml
 ```
 
 ### Step 4 故障注入覆盖（`edgeflow_scheduler_fault_tests` + `edgeflow_cli_tests`）
 - **4 种背压策略持续超载有界性**：验证 `queue_peak_size <= capacity`、上游 `BufferPool` 零槽位残留、`open_fds_delta == 0`、`conservation_ok == true`。
 - **间歇性 NPU 故障隔离 + 连续失败熔断**：间歇错误隔离不拖垮 Worker；连续失败达阈值立即打开熔断器并快速中止排队请求。
 - **真实 `SIGTERM` 优雅退出**：子进程在 `Block` 背压满载阻塞态收到真实 `SIGTERM` 后毫秒级唤醒生产者、等待在途推理结束并逆序释放资源，线程数与 FD 零泄漏。
-- **磁盘只读 / 不可写路径故障**：`--output` 指向只读目录返回明确退出码 `1`，无未处理异常。
+- **磁盘只读 / 不可写路径故障**：`bench.output` 指向只读目录返回明确退出码 `1`，无未处理异常。
